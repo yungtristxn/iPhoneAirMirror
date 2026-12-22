@@ -22,10 +22,10 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
         RECT area{0,0,3840,2160},phone{300,200,300+LONG(166*scale),200+LONG(600*scale)};
         auto card=status_card_size(phone,area,scale);const int card_left=phone.left+(phone.right-phone.left-card.width)/2;
         auto rail=palette_placement(phone,area,scale,false,false,false);
-        UI_REQUIRE(card.compact&&card.width<phone.right-phone.left&&card.height==int(244*scale));
+        UI_REQUIRE(card.compact&&card.width<phone.right-phone.left&&card.height==int(196*scale));
         UI_REQUIRE(card_left>=phone.left&&card_left+card.width<=phone.right&&card_left+card.width<rail.x);
         phone.right=phone.left+LONG(400*scale);card=status_card_size(phone,area,scale);
-        UI_REQUIRE(!card.compact&&card.width==int(340*scale)&&card.height==int(218*scale));
+        UI_REQUIRE(!card.compact&&card.width==int(340*scale)&&card.height==int(138*scale));
     }
     // The rail remains inside each work area even when neither external side
     // fits (the original 1830-wide window at the left edge is included).
@@ -204,13 +204,37 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     UI_REQUIRE(GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)==objects);
     palette_proc(palette_,WM_MOUSEMOVE,0,point(1));UI_REQUIRE(palette_surface_->draws==draws+1&&palette_surface_->allocations==allocations);
     set_volume(.42f);UI_REQUIRE(palette_surface_->draws==draws+2&&palette_surface_->allocations==allocations);
+    // Saved window state survives a round trip and never restores off-screen.
+    {
+        const ShellPreferences before=preferences();RECT start;GetWindowRect(window,&start);
+        ShellPreferences saved{35,1,0,1,1,start.left+8,start.top+8,start.left+8+(start.right-start.left)*3/4,start.top+8+(start.bottom-start.top)*3/4};
+        apply_preferences(saved);const ShellPreferences loaded=preferences();
+        UI_REQUIRE(loaded.volume==35&&loaded.collapsed&&loaded.sized&&loaded.placed&&user_sized_&&controls_collapsed_);
+        UI_REQUIRE(std::abs((loaded.right-loaded.left)-(saved.right-saved.left))<=8&&std::abs(loaded.left-saved.left)<=8);
+        ShellPreferences lost=saved;lost.left=lost.top=200000;lost.right=200400;lost.bottom=200800;lost.volume=0;
+        apply_preferences(lost);const ShellPreferences kept=preferences();
+        UI_REQUIRE(kept.left==loaded.left&&kept.right==loaded.right&&kept.volume==35);
+        const float level=volume;volume=1e-8f;UI_REQUIRE(preferences().volume==1);volume=level; // Rounding leaves a residue at zero.
+        key('T');UI_REQUIRE(preferences().topmost&&(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST));
+        key('T');UI_REQUIRE(!preferences().topmost&&!(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST));
+        apply_preferences(before);user_sized_=false;default_size(true);
+    }
     // Explicit failures stay visible through cleanup; a dead listener must not
     // become Ready merely because its error is dismissed or a session ends.
     set_status(4,L"Synthetic decoder failure");reset_video();set_status(0,L"Ready");paint_status_panel();
     UI_REQUIRE(status==4&&status_message()==L"Synthetic decoder failure"&&painted_status_kind_==4&&status_surface_->width>0);
     key(VK_ESCAPE);UI_REQUIRE(status<3&&status_dismissed.exchange(false));
     set_status(5,L"Listener unavailable");set_status(0,L"Ready");UI_REQUIRE(!dismiss_error()&&status==5);
-    set_status(3,L"Restoring Windows playback");UI_REQUIRE(status==3);set_status(6,L"");UI_REQUIRE(status<3);
+    set_status(4,L"Late session error");UI_REQUIRE(status==5&&status_message()==L"Listener unavailable");
+    set_status(3,L"");set_status(6,L"");set_status(7,L"");UI_REQUIRE(status==0&&idle_state()==2);
+    set_status(8,L"");UI_REQUIRE(idle_state()==3);set_status(9,L"");UI_REQUIRE(idle_state()==4);set_status(1,L"");UI_REQUIRE(idle_state()==1);set_status(0,L"");UI_REQUIRE(idle_state()==0);
+    set_status(5,L"Listener unavailable");
+    status_dismissed=false;set_status(3,L"Restoring Windows playback");UI_REQUIRE(status==3);set_status(6,L"");UI_REQUIRE(status<3&&status_dismissed.exchange(false));
+    if(directory&&*directory){
+        set_status(5,L"Connect speakers or headphones to continue.",L"No audio output");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-audio.png").c_str())));
+        set_status(3,L"");set_status(4,L"The video stream stopped. Reconnect your iPhone.");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-error.png").c_str())));
+        set_status(6,L"");
+    }
     set_status(4,std::wstring(300,L'x')+L"\n");UI_REQUIRE(status_message().size()==256);set_status(6,L"");
     // Query and operate the real native providers directly in this hidden
     // window; no external UI Automation client or desktop input is involved.

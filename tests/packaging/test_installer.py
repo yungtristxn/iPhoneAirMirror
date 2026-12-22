@@ -1,4 +1,5 @@
 """Silent installer-policy fixtures; these tests never execute an installer."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("installer_package", ROOT / "scripts/Package-Installer.py")
@@ -29,17 +31,9 @@ class InstallerPolicy(unittest.TestCase):
         self.temp.cleanup()
 
     def fixture(self):
-        files = {"LICENSE.md": "GPL fixture", "NOTICE.md": "notices", "README.txt": "portable",
-                 "Start-iPhoneAirMirror.cmd": "launcher", "local/display-aspect.txt": "994 2160\n",
-                 "source/Cargo.toml": '[package]\nname="test-only"\nversion="0.1.0-beta.1"\n',
-                 "source/Cargo.lock": "lock", "source/build.rs": "build", "source/src/main.rs": "main",
-                 "source/native/windows.cpp": "native", "source/native/codec_ffmpeg.cpp": "codec",
-                 "source/vendor/playfair/LICENSE.md": "GPL fixture", "source/assets/app-icon.ico": "icon fixture",
-                 "source/.cargo/config.toml": "vendored", "source/REBUILD.txt": "build recipe",
-                 "source/vendor/rust/crate/src/lib.rs": "crate fixture",
-                 "source/vendor/ffmpeg/source.tar.xz": "source archive fixture",
-                 "licenses/RUST-DEPENDENCIES.json": "{}",
-                 "source/build-info/native-build.json": json.dumps({"target": "x86_64-pc-windows-msvc", "aac": {"backend": "ffmpeg-native-aac"}})}
+        files = {name: name for name in ("LICENSE.md", "NOTICE.md", "README.txt", "local/display-aspect.txt",
+                                         "licenses/RUST-DEPENDENCIES.json", "licenses/THIRD_PARTY.md",
+                                         "licenses/PlayFair-GPLv3.md", "licenses/FFmpeg/COPYING.LGPLv2.1")}
         for name, value in files.items():
             installer.write(self.input / name, value)
         header = bytearray(70)
@@ -47,19 +41,34 @@ class InstallerPolicy(unittest.TestCase):
         struct.pack_into("<I", header, 0x3c, 64)
         header[64:] = b"PE\0\0\x64\x86"
         (self.input / installer.EXECUTABLE).write_bytes(header)
-        sources = {name.removeprefix("source/"): installer.sha(self.input / name)
-                   for name in files if name.startswith("source/") and "/build-info/" not in name}
-        installer.write(self.input / "source/build-info/application-sources.json", json.dumps(sources))
-        record = {"schemaVersion": 2, "displayName": installer.DISPLAY_NAME, "executable": installer.EXECUTABLE,
-                  "target": "x86_64-pc-windows-msvc", "profile": "legacy", "version": "0.1.0-beta.1",
+        record = {"schemaVersion": 3, "displayName": installer.DISPLAY_NAME, "executable": installer.EXECUTABLE,
+                  "target": "x86_64-pc-windows-msvc", "profile": "legacy", "version": "1.0.0", "channel": "stable",
                   "features": sorted(installer.portable.PROFILES["legacy"]["resolved"]),
-                  "audioBackend": "FFmpeg native AAC; no FDK", "sourceDirty": False,
-                  "sourceBaseCommit": "1" * 40, "channel": "beta", "releaseQualified": False,
-                  "sourceFiles": len(sources), "sourceTreeSha256": installer.portable.snapshot_hash(sources),
-                  "sha256": installer.sha(self.input / installer.EXECUTABLE)}
+                  "audioBackend": "FFmpeg native AAC; no FDK",
+                  "sha256": installer.sha(self.input / installer.EXECUTABLE), "source": self.source_archive()}
         installer.write(self.input / "BUILD.json", json.dumps(record))
         self.checksums()
         return record
+
+    def source_archive(self, **changes):
+        """A complete source archive; changes replace (or with None drop) entries after hashing."""
+        redirect = installer.portable.VENDOR_REDIRECT
+        app = {"Cargo.toml": b'[package]\nname="test-only"\nversion="1.0.0"\n', "Cargo.lock": b"lock", "build.rs": b"build",
+               "src/main.rs": b"main", ".cargo/config.toml": b"flags\n", "vendor/playfair/LICENSE.md": b"GPL fixture"}
+        hashes = {name: hashlib.sha256(value).hexdigest() for name, value in app.items()}
+        entries = dict(app, **{".cargo/config.toml": b"flags\n" + redirect, "REBUILD.txt": b"recipe",
+                               "vendor/rust/crate/src/lib.rs": b"crate", "vendor/ffmpeg/ffmpeg.tar.xz": b"archive",
+                               "build-info/application-sources.json": json.dumps(hashes).encode(),
+                               "build-info/native-build.json": json.dumps(
+                                   {"target": "x86_64-pc-windows-msvc", "aac": {"backend": "ffmpeg-native-aac"}}).encode()})
+        entries.update(changes)
+        path = self.input.parent / "example-source.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, value in entries.items():
+                if value is not None:
+                    archive.writestr("example-source/" + name, value)
+        return {"archive": path.name, "sha256": installer.sha(path), "commit": "1" * 40, "dirty": False,
+                "treeSha256": installer.portable.snapshot_hash(hashes), "files": len(hashes)}
 
     def checksums(self):
         entries = sorted(path for path in self.input.rglob("*") if path.is_file() and path.name != "SHA256SUMS.txt")
@@ -86,20 +95,30 @@ class InstallerPolicy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Private|user data"):
             installer.verify_package(self.input)
 
-    def test_wrong_profile_dirty_source_and_stable_claim_are_rejected(self):
-        for field, value in [("profile", "hap"), ("sourceDirty", True), ("channel", "stable"),
-                             ("releaseQualified", True), ("version", "0.1.0"), ("displayName", "Old name")]:
+    def test_wrong_profile_channel_version_and_name_are_rejected(self):
+        for field, value in [("profile", "hap"), ("channel", "beta"), ("version", "1.0.0-beta.1"),
+                             ("version", "1.0.1"), ("displayName", "Old name"), ("source", None)]:
             record = dict(self.record, **{field: value})
             installer.write(self.input / "BUILD.json", json.dumps(record))
             self.checksums()
             with self.assertRaises(RuntimeError, msg=field):
                 installer.verify_package(self.input)
 
-    def test_rehashing_source_file_does_not_hide_source_snapshot_mismatch(self):
-        installer.write(self.input / "source/src/main.rs", "modified after build")
-        self.checksums()
-        with self.assertRaisesRegex(RuntimeError, "source snapshot"):
+    def test_missing_changed_or_incomplete_source_archive_is_rejected(self):
+        archive = self.input.parent / "example-source.zip"
+        original = archive.read_bytes()
+        archive.write_bytes(original + b"changed")
+        with self.assertRaisesRegex(RuntimeError, "missing or differs"):
             installer.verify_package(self.input)
+        archive.unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing or differs"):
+            installer.verify_package(self.input)
+        for change in [{"src/main.rs": b"modified after build"}, {".cargo/config.toml": b"other flags\n"},
+                       {"vendor/ffmpeg/ffmpeg.tar.xz": None}, {"REBUILD.txt": None}]:
+            installer.write(self.input / "BUILD.json", json.dumps(dict(self.record, source=self.source_archive(**change))))
+            self.checksums()
+            with self.assertRaisesRegex(RuntimeError, "mismatch|incomplete", msg=str(change)):
+                installer.verify_package(self.input)
 
     def test_paths_reject_traversal_inno_expansion_and_windows_aliases(self):
         for name in ["../private", "/absolute", "C:/private", "source/../private", "source\\private",
@@ -137,18 +156,20 @@ class InstallerPolicy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "i386"):
             installer.verify_setup_machine(path)
 
-    def test_template_has_no_automatic_launch_or_recursive_deletion(self):
+    def test_template_launches_only_on_request_and_never_removes_user_data(self):
         source = (ROOT / "scripts/installer/iPhoneAirMirror.iss").read_text(encoding="utf-8")
-        for section in ("[Run]", "[UninstallRun]", "[InstallDelete]", "[UninstallDelete]", "[Registry]"):
+        for section in ("[UninstallRun]", "[UninstallDelete]", "[Registry]"):
             self.assertNotIn("\n" + section + "\n", source)
-        for setting in ("PrivilegesRequired=lowest", "MinVersion=10.0.15063", "CloseApplications=no", "RestartApplications=no",
-                        "CreateUninstallRegKey=no", 'Parameters: "--data-dir ""{localappdata}\\iPhone Air Mirror"""',
+        for setting in ("PrivilegesRequired=lowest", "MinVersion=10.0.15063", "AppMutex=iPhoneAirMirror.App",
+                        "CreateUninstallRegKey=no", "nowait postinstall skipifsilent; Check: WorkerIsReady",
                         "SetErrorMode($8003)", "TestInstallDirectoryPascal", "SafeAncestors", "DLLGetLastError",
-                        "ExtractTemporaryFile('iPhoneAirMirror-preflight.exe')", "Check: WorkerIsReady",
-                        "GetCustomSetupExitCode", "Result := 20", "needs repair"):
+                        "ExtractTemporaryFile('iPhoneAirMirror-preflight.exe')", "GetCustomSetupExitCode", "Result := 20"):
             self.assertIn(setting, source)
-        self.assertNotIn("DirectoryHasFiles", source)
-        self.assertNotIn("RaiseException(", source)
+        removed = source.split("[InstallDelete]")[1].split("[Files]")[0]
+        self.assertEqual(removed.count("filesandordirs"), 1)
+        self.assertIn('Type: filesandordirs; Name: "{app}\\source"', removed)
+        for unwanted in ("{localappdata}", "--data-dir", "vc_redist", "RaiseException("):
+            self.assertNotIn(unwanted, source)
 
 
 if __name__ == "__main__":

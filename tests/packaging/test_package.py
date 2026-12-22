@@ -42,6 +42,7 @@ class PackagePolicy(unittest.TestCase):
         candidate.mkdir(parents=True)
         marker = candidate / "AirMirrorLite.exe"
         marker.write_bytes(b"preserved")
+        self.assertEqual(package.output_path(self.root / "work/trial", directory=True), self.root / "work/trial")
         for target in [candidate, candidate / "new-copy", self.root / "new-copy"]:
             with self.assertRaises(RuntimeError):
                 package.output_path(target, directory=True)
@@ -51,9 +52,9 @@ class PackagePolicy(unittest.TestCase):
 
     def test_source_selection_excludes_state_fdk_and_traversal(self):
         for name in ["src/main.rs", "docs/STATE.md", "vendor/playfair/upstream-reference/fairplay_playfair.c",
-                     "scripts/Package-Share.py", "Cargo.lock"]:
+                     "scripts/Package-Share.py", "Cargo.lock", ".cargo/config.toml"]:
             self.assertTrue(package.included_source(name), name)
-        for name in ["local/identity.dpapi", "work/cache.txt", "dist/receiver.log", "vendor/fdk-aac/NOTICE",
+        for name in ["local/identity.dpapi", ".cargo/credentials.toml", "work/cache.txt", "dist/receiver.log", "vendor/fdk-aac/NOTICE",
                      "/src/file.rs", "src/../../private.txt", "src\\main.rs"]:
             self.assertFalse(package.included_source(name), name)
 
@@ -81,6 +82,9 @@ class PackagePolicy(unittest.TestCase):
             path.write_bytes(bad)
             with self.assertRaises(RuntimeError):
                 package.verify_pe(path)
+        path.write_bytes(header + b"\0VCRUNTIME140_1.dll\0")
+        with self.assertRaisesRegex(RuntimeError, "redistributable"):
+            package.verify_pe(path)
         struct.pack_into("<I", header, 0x3c, 0xffffffff)
         path.write_bytes(header)
         with self.assertRaisesRegex(RuntimeError, "offset"):
@@ -90,7 +94,7 @@ class PackagePolicy(unittest.TestCase):
         stage = self.root / "stage"
         package.write(stage / "local/display-aspect.txt", "994 2160\n")
         self.assertEqual(len(package.package_files(stage)), 1)
-        for relative in ["IDENTITY.DPAPI", "nested/receiver.log", "local/unknown.txt", ".git/config"]:
+        for relative in ["IDENTITY.DPAPI", "nested/receiver.log", "local/window.txt", "local/unknown.txt", ".git/config"]:
             path = stage / relative
             package.write(path, "private")
             with self.assertRaises(RuntimeError, msg=relative):
@@ -100,15 +104,15 @@ class PackagePolicy(unittest.TestCase):
     def test_zip_entries_match_staged_bytes_and_existing_archive_is_preserved(self):
         stage = self.root / "stage"
         package.write(stage / "LICENSE.md", "license\n")
-        package.write(stage / "source/src/main.rs", "source\n")
+        package.write(stage / "src/main.rs", "source\n")
         archive = self.root / "dist/release.zip"
-        self.assertEqual(package.archive_package(stage, archive), 2)
+        self.assertEqual(package.archive_package(stage, archive, "example"), 2)
         before = archive.read_bytes()
         with zipfile.ZipFile(archive) as result:
-            self.assertEqual(result.read("iPhoneAirMirror/source/src/main.rs"), b"source\n")
+            self.assertEqual(result.read("example/src/main.rs"), b"source\n")
             self.assertIsNone(result.testzip())
         with self.assertRaisesRegex(RuntimeError, "preserved"):
-            package.archive_package(stage, archive)
+            package.archive_package(stage, archive, "example")
         self.assertEqual(archive.read_bytes(), before)
         self.assertEqual(list(archive.parent.glob("*.partial-*")), [])
 

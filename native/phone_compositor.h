@@ -154,7 +154,7 @@ struct PhoneCompositor {
             canvas->FillRoundedRectangle(screen,brush.Get());
             // The graphics-independent error card owns recovery/failure text.
             if(shell.idle_artwork_visible())
-                idle_result=draw_idle_artwork(canvas.Get(),writing.Get(),screen.rect,cr,s,shell.status);
+                idle_result=draw_idle_artwork(canvas.Get(),writing.Get(),screen.rect,cr,s,shell.idle_state());
         }
         CHECK(canvas->EndDraw());CHECK(idle_result);if(diagnostic_path){CHECK(save_idle_artwork(surface.Get(),diagnostic_path));}
         if(idle_readback){

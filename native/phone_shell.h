@@ -8,6 +8,11 @@
 #include <mutex>
 #include "control_layout.h"
 class ControlPainter;
+// Plain values shared with Rust. They restore the window, never media state.
+struct ShellPreferences {
+    int volume=100,collapsed=0,topmost=0,sized=0,placed=0;
+    int left=0,top=0,right=0,bottom=0;
+};
 class PaletteSurface;
 class PhoneAccessibility;
 struct AccessibilityRequest;
@@ -22,27 +27,32 @@ public:
     std::atomic<bool> screen_blank{false};
     std::atomic<float> volume{1.0f};
     std::atomic<int> status{0}; // ready, connecting, streaming
+    std::atomic<int> idle_notice{0}; // 0 none, 1 no network, 2 port in use, 3 not visible
     std::atomic<bool> status_dismissed{false};
     PhoneShell();
     ~PhoneShell();
     HRESULT create(HANDLE wake, bool hidden);
     HRESULT self_test(const wchar_t* render_directory);
     void show();
+    void restore(const ShellPreferences& saved);
+    ShellPreferences preferences() const;
     void shutdown();
     void video_size(UINT width,UINT height);
     void reset_video();
     void set_title(const std::wstring& title);
-    void set_status(int kind,const std::wstring& message);
+    void set_status(int kind,const std::wstring& message,const wchar_t* title=nullptr);
     std::wstring status_message() const;
+    std::wstring status_title() const;
     // The independent software status card exclusively owns failure/recovery
     // text. Idle chrome underneath must not duplicate it or expose its icon.
     bool idle_artwork_visible() const {return !screen_blank.load()&&!has_video.load()&&status.load()<3;}
+    int idle_state() const {const int notice=idle_notice;return status.load()==0&&notice?notice+1:status.load();}
     float gain() const {return muted.load()?0.0f:volume.load();}
     float dpi_scale() const;
     static int rim_pixels(float scale){return std::max(5,int(7*scale+.5f));}
     static float corner_radius(UINT width,UINT height,float scale);
     static constexpr UINT WM_SHUTDOWN=WM_APP+1, WM_FORMAT=WM_APP+2, WM_REFRESH=WM_APP+3, WM_SHOW=WM_APP+4, WM_TEST=WM_APP+5,
-        WM_SOURCE_FORMAT=WM_APP+6, WM_SOURCE_RESET=WM_APP+7, WM_ACCESSIBILITY=WM_APP+8;
+        WM_SOURCE_FORMAT=WM_APP+6, WM_SOURCE_RESET=WM_APP+7, WM_ACCESSIBILITY=WM_APP+8, WM_PREFERENCES=WM_APP+9;
 private:
     friend class PhoneAccessibility;
     HWND palette_=nullptr,tooltip_=nullptr,status_panel_=nullptr;
@@ -50,7 +60,7 @@ private:
     HANDLE wake_=nullptr;
     std::thread thread_;
     bool hidden_=false, popup_=false, tracking_=false, dragging_slider_=false, user_sized_=false,hover_pending_=false,hide_volume_pending_=false;
-    bool controls_collapsed_=false,dock_right_=true;
+    bool controls_collapsed_=false,dock_right_=true,topmost_=false;
     ULONGLONG hide_volume_deadline_=0;
     int hot_=-1, pressed_=-1, keyboard_focus_=-1, rail_x_=0, flyout_x_=0, palette_width_=control_layout::rail_width,arrow_x_=84;
     int wheel_delta_=0;
@@ -65,11 +75,11 @@ private:
     std::unique_ptr<ControlPainter> painter_;
     std::unique_ptr<PaletteSurface> palette_surface_;
     std::unique_ptr<PaletteSurface> status_surface_;
-    std::wstring painted_status_;
+    std::wstring painted_status_,painted_title_;
     int painted_status_kind_=-1;
     std::unique_ptr<PhoneAccessibility> accessibility_;
     mutable std::mutex status_mutex_;
-    std::wstring status_reason_;
+    std::wstring status_reason_,status_title_;
     UINT_PTR error_generation_=0;
     HRESULT initial_paint_=E_PENDING;
     void default_size(bool center=false);
@@ -78,13 +88,16 @@ private:
     void shape_window();
     void update_icons();
     void place_palette();
-    void paint_status_panel();
+    HRESULT paint_status_panel(const wchar_t* diagnostic_path=nullptr);
     bool dismiss_error();
     LRESULT accessibility_request(AccessibilityRequest& request);
     void accessibility_changed();
     HRESULT paint_palette(const wchar_t* diagnostic_path=nullptr,float diagnostic_scale=0);
     void toggle_fullscreen();
     void toggle_mute();
+    void set_topmost(bool enabled);
+    void close();
+    void apply_preferences(const ShellPreferences& saved);
     void set_volume(float level);
     void invoke(int button);
     void pointer_volume(int x);

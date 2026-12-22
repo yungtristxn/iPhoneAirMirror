@@ -6,8 +6,8 @@ $manifest=Get-Content -LiteralPath (Join-Path $Prefix 'airmirror-ffmpeg.json') -
 if($manifest.schemaVersion -ne 1 -or $manifest.source.version -ne $pins.source.version -or
    $manifest.source.sha256 -ne $pins.source.sha256 -or $manifest.source.tag -ne $pins.source.tag -or
    $manifest.source.commit -ne $pins.source.commit -or $manifest.source.signingFingerprint -ne $pins.source.signingFingerprint -or
-   $manifest.target -ne 'x86_64-pc-windows-msvc' -or $manifest.runtime -ne 'MD') {
-    throw 'Unexpected FFmpeg source, target or runtime; rebuild the pinned experiment dependency'
+   $manifest.target -ne 'x86_64-pc-windows-msvc' -or $manifest.runtime -ne 'MT') {
+    throw 'Unexpected FFmpeg source, target or runtime; run scripts/Build-FFmpeg.ps1'
 }
 foreach($library in @('avcodec','avutil')) {
     $entry=$manifest.libraries.$library
@@ -20,4 +20,4 @@ if((Get-FileHash -LiteralPath (Join-Path $Prefix 'config/config.h')).Hash -ne $m
    (Get-FileHash -LiteralPath (Join-Path $Prefix 'config/config_components.h')).Hash -ne $manifest.configuration.componentsSha256){
     throw 'FFmpeg configuration verification failed'
 }
-Write-Output 'Verified pinned FFmpeg source identity, x64 /MD build, configuration and static library hashes.'
+Write-Output 'Verified pinned FFmpeg source identity, x64 /MT build, configuration and static library hashes.'

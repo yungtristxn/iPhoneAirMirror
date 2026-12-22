@@ -199,7 +199,7 @@ struct App {
     VideoFrame last_frame{};
     bool video_slot_reserved=false,video_sync=true;
     uint64_t visibility_serial=0,visibility_skips=0;bool screen_suspended=false;
-    bool high_resolution_timer=false;
+    bool high_resolution_timer=false,display_awake=false;
     double present_retry_at=0;
     ComPtr<ID3D11Texture2D> paused_texture,spare_paused_texture;
     ComPtr<IMFSample> spare_paused_sample;
@@ -227,7 +227,7 @@ struct App {
         if(!DuplicateHandle(GetCurrentProcess(),wake.h,GetCurrentProcess(),&endpoint_notice->wake.h,EVENT_MODIFY_STATE,FALSE,0))return HRESULT_FROM_WIN32(GetLastError());
         CHECK(audio_enumerator->RegisterEndpointNotificationCallback(endpoint_notice.Get()));endpoint_registered=true;return S_OK;
     }
-    HRESULT init(bool hidden,bool require_audio=true) {
+    HRESULT init(bool hidden,bool require_audio=true,const ShellPreferences* saved=nullptr) {
         // Only the isolated, hidden artwork exporter may omit endpoint setup.
         // am_open (normal receiver and media tests) always keeps audio required.
         if(!require_audio&&!hidden)return E_INVALIDARG;
@@ -241,9 +241,17 @@ struct App {
         high_resolution_timer=presentation_timer.h!=nullptr;
         if(!presentation_timer.h)presentation_timer.h=CreateWaitableTimerW(nullptr,FALSE,nullptr);
         if(!presentation_timer.h)return HRESULT_FROM_WIN32(GetLastError());
-        CHECK(shell.create(wake.h,hidden));window=shell.window;
+        CHECK(shell.create(wake.h,hidden));window=shell.window;if(saved)shell.restore(*saved);
         CHECK(init_graphics());
-        if(require_audio){CHECK(init_audio_notifications());CHECK(init_audio());}
+        if(require_audio){
+            CHECK(init_audio_notifications());HRESULT hr=init_audio();
+            if(FAILED(hr)){
+                // Open anyway; the endpoint notification resumes setup. Hidden
+                // validation runs still require a working output.
+                if(hidden)return hr;
+                release_audio();audio_pending=true;audio_retries=3;audio_unavailable();
+            }
+        }
         if (!hidden) shell.show();
         return S_OK;
     }
@@ -313,13 +321,20 @@ struct App {
     }
     static bool audio_fault(HRESULT hr){return hr==AUDCLNT_E_DEVICE_INVALIDATED||hr==AUDCLNT_E_RESOURCES_INVALIDATED||hr==AUDCLNT_E_SERVICE_NOT_RUNNING;}
     static bool graphics_fault(HRESULT hr){return hr==DXGI_ERROR_DEVICE_REMOVED||hr==DXGI_ERROR_DEVICE_RESET||hr==DXGI_ERROR_DEVICE_HUNG||hr==D2DERR_RECREATE_TARGET;}
-    void recovery_status(int kind,const wchar_t* reason){if(!external_unavailable)shell.set_status(kind,reason);}
+    void recovery_status(int kind,const wchar_t* reason,const wchar_t* title=nullptr){if(!external_unavailable)shell.set_status(kind,reason,title);}
+    void audio_unavailable(){recovery_status(5,L"Connect speakers or headphones to continue.",L"No audio output");}
+    void keep_display_awake(){
+        // Mirrored video has no local input, so Windows would otherwise dim it.
+        const bool wanted=shell.has_video&&!screen_suspended&&!IsIconic(window)&&!shell.quit;
+        if(wanted==display_awake)return;
+        display_awake=wanted;SetThreadExecutionState(wanted?ES_CONTINUOUS|ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED:ES_CONTINUOUS);
+    }
     bool recover_fault(HRESULT hr){
         if(!audio_fault(hr)&&!graphics_fault(hr)&&device){HRESULT removed=device->GetDeviceRemovedReason();if(FAILED(removed))hr=DXGI_ERROR_DEVICE_REMOVED;}
         if(audio_fault(hr)){release_audio();audio_pending=true;audio_retries=0;audio_retry_at=now_seconds();}
         else if(graphics_fault(hr)){release_graphics();graphics_pending=true;graphics_retries=0;graphics_retry_at=now_seconds();}
         else return false;
-        shell.reset_video();shell.disconnect=true;recovery_status(3,audio_fault(hr)?L"Audio device changed. Reconnecting…":L"Graphics device changed. Reconnecting…");return true;
+        shell.reset_video();shell.disconnect=true;recovery_status(3,audio_fault(hr)?L"The audio device changed.":L"The graphics device changed.");return true;
     }
     void service_recovery(bool synthetic_failure=false){
         // Notifications are coalesced; only the owning thread queries the render/default route.
@@ -329,12 +344,12 @@ struct App {
         if(audio_pending&&audio_retries<3&&now>=audio_retry_at){
             ++audio_retries;HRESULT hr=synthetic_failure?E_FAIL:init_audio();
             if(SUCCEEDED(hr)){audio_pending=false;++audio_recoveries;recovered=true;}
-            else {release_audio();audio_retry_at=now+.25*audio_retries;recovery_status(audio_retries==3?5:3,L"Audio unavailable. Reconnect an output device, then reconnect mirroring.");}
+            else {release_audio();audio_retry_at=now+.25*audio_retries;if(audio_retries==3)audio_unavailable();else recovery_status(3,L"The audio device changed.");}
         }
         if(graphics_pending&&graphics_retries<3&&now>=graphics_retry_at){
             ++graphics_retries;HRESULT hr=synthetic_failure?E_FAIL:init_graphics();
             if(SUCCEEDED(hr)){graphics_pending=false;++graphics_recoveries;recovered=true;}
-            else {release_graphics();graphics_retry_at=now+.25*graphics_retries;recovery_status(graphics_retries==3?5:3,L"Graphics unavailable. Reconnect mirroring to retry, or restart the receiver.");}
+            else {release_graphics();graphics_retry_at=now+.25*graphics_retries;if(graphics_retries==3)recovery_status(5,L"The graphics device is unavailable.");else recovery_status(3,L"The graphics device changed.");}
         }
         if(recovered&&!audio_pending&&!graphics_pending)recovery_status(6,L"");
     }
@@ -663,6 +678,8 @@ struct Discovery {
     DNS_SERVICE_REGISTER_REQUEST req{}; DNS_SERVICE_CANCEL cancel{};
     PDNS_SERVICE_INSTANCE instance = nullptr; Handle done; std::atomic<DWORD> status{ERROR_IO_PENDING};
     ULONGLONG started=GetTickCount64();
+    // Contexts Windows never finished with; they stay allocated until exit.
+    inline static std::atomic<unsigned> abandoned{0};
     std::wstring name,host;std::vector<std::wstring> keys,values;std::vector<PCWSTR> key_ptrs,value_ptrs;
     Discovery(){done.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);}
     static void WINAPI callback(DWORD result, void* ctx, PDNS_SERVICE_INSTANCE returned) {
@@ -760,9 +777,30 @@ int am_lan_ipv4(const uint8_t* requested,uint8_t* address, uint32_t* index, uint
     }
     error_hr(requested?"Requested address is not on an active Wi-Fi or Ethernet LAN with a local IPv4 address and gateway":"No active Wi-Fi or Ethernet LAN with a local IPv4 address and gateway. Connect this PC and iPhone to the same router",E_FAIL);return 0;
 }
-void am_show_error(const char* message) { auto s=wide(message);MessageBoxW(nullptr,s.c_str(),L"iPhone Air Mirror error",MB_OK|MB_ICONERROR); }
+void am_show_error(const char* message) { auto s=wide(message);MessageBoxW(nullptr,s.c_str(),L"iPhone Air Mirror",MB_OK|MB_ICONERROR); }
 double am_now() { return now_seconds(); }
-void* am_open(int hidden) { auto a = std::make_unique<App>(); HRESULT hr = a->init(hidden != 0); if (FAILED(hr)) { error_hr("Windows initialization", hr); return nullptr; } return a.release(); }
+int am_hostname(char* output,unsigned cap){
+    wchar_t name[256];DWORD length=ARRAYSIZE(name);
+    if(!output||!GetComputerNameExW(ComputerNameDnsHostname,name,&length))return 0;
+    return WideCharToMultiByte(CP_UTF8,0,name,-1,output,int(cap),nullptr,nullptr)>0;
+}
+int am_single_instance(){
+    // Held until process exit. A closing receiver is already hidden: wait for it.
+    static Handle instance;instance.h=CreateMutexW(nullptr,TRUE,L"iPhoneAirMirror.App");
+    if(!instance.h||GetLastError()!=ERROR_ALREADY_EXISTS)return 1;
+    for(int i=0;i<100;++i){
+        const HWND existing=FindWindowW(L"AirMirrorLiteWindow",nullptr);
+        if(existing&&IsWindowVisible(existing)){
+            if(IsIconic(existing))ShowWindowAsync(existing,SW_RESTORE);
+            SetForegroundWindow(existing);return 0;
+        }
+        const DWORD ready=WaitForSingleObject(instance.h,100);
+        if(ready==WAIT_OBJECT_0||ready==WAIT_ABANDONED)return 1;
+    }
+    return 1;
+}
+void am_preferences(void* p,ShellPreferences* output){if(output)*output=static_cast<App*>(p)->shell.preferences();}
+void* am_open(int hidden,const ShellPreferences* saved) { auto a = std::make_unique<App>(); HRESULT hr = a->init(hidden != 0,true,saved); if (FAILED(hr)) { error_hr("Windows initialization", hr); return nullptr; } return a.release(); }
 void am_close(void* p) { delete static_cast<App*>(p); }
 void* am_wake_handle(void* p) {
     HANDLE handle=nullptr;
@@ -788,7 +826,7 @@ int am_wait(void* p,unsigned wait_ms){
 }
 int am_dispatch(void* p){
     auto a=static_cast<App*>(p);if(a->shell.quit)return 0;
-    a->service_recovery();
+    a->service_recovery();a->keep_display_awake();
     if(a->shell.disconnect.exchange(false))return 2;
     HRESULT hr=a->graphics_pending?S_OK:a->tick();
     if(FAILED(hr)){if(!a->recover_fault(hr)){error_hr("media presentation",hr);return -1;}}
@@ -904,6 +942,7 @@ const char* am_stats(void* p) {
 }
 void* am_discover(const char* name, const char* host, unsigned short port, const uint8_t* address, uint32_t interface_index, const char* const* keys, const char* const* values, unsigned count) {
     if (count > 32) return nullptr;
+    if(Discovery::abandoned>=32){error_hr("DNS-SD is not responding",HRESULT_FROM_WIN32(ERROR_TIMEOUT));return nullptr;}
     auto d = std::make_unique<Discovery>();
     if(!d->done.h)return nullptr;
     for(unsigned i=0;i<count;++i){d->keys.push_back(wide(keys[i]));d->values.push_back(wide(values[i]));}
@@ -933,12 +972,12 @@ void am_undiscover(void* p) {
     if(WaitForSingleObject(d->done.h,0)!=WAIT_OBJECT_0){
         DnsServiceRegisterCancel(&d->cancel);
         // Never free callback context while Windows could still be using it.
-        // At most two pending contexts live until process exit on OS failure.
-        if(WaitForSingleObject(d->done.h,1000)!=WAIT_OBJECT_0)return;
+        // Retries stop once too many have been left behind.
+        if(WaitForSingleObject(d->done.h,1000)!=WAIT_OBJECT_0){++Discovery::abandoned;return;}
     }
     if(d->status!=ERROR_SUCCESS){delete d;return;}
     ResetEvent(d->done.h); DWORD rc = DnsServiceDeRegister(&d->req, nullptr);
-    if (rc == DNS_REQUEST_PENDING && WaitForSingleObject(d->done.h, 5000) != WAIT_OBJECT_0) return;
+    if (rc == DNS_REQUEST_PENDING && WaitForSingleObject(d->done.h, 5000) != WAIT_OBJECT_0) {++Discovery::abandoned;return;}
     delete d;
 }
 int am_protect(const uint8_t* in, unsigned len, uint8_t* out, unsigned cap, int decrypt) {
@@ -973,7 +1012,7 @@ void* am_worker_start() {
     struct SidGuard { PSID s; ~SidGuard() { FreeSid(s); } } sg{sid};
     std::wstring path;hr=current_executable(path);
     if(SUCCEEDED(hr))hr=worker_executable_access(path,sid,false);
-    if(FAILED(hr)){error_hr("Worker execute access unavailable: run --provision-worker once as this executable's owner",hr);return nullptr;}
+    if(FAILED(hr)){error_hr("Audio decoder is not allowed to run from this folder",hr);return nullptr;}
     Handle child_in, child_out;
     GUID pipe_id{};if(FAILED(CoCreateGuid(&pipe_id)))return nullptr;wchar_t guid[40];StringFromGUID2(pipe_id,guid,40);
     std::wstring pipe_name=L"\\\\.\\pipe\\AirMirrorLite-"+std::to_wstring(GetCurrentProcessId())+L"-"+guid;

@@ -23,7 +23,13 @@ fn main() {
                     | "--decoder-experiment"
             )
         }) {
-            native::show_error(&format!("{e:#}"));
+            let details = e.chain().skip(1).map(ToString::to_string);
+            let details = details.collect::<Vec<_>>().join("\n");
+            native::show_error(&if details.is_empty() {
+                e.to_string()
+            } else {
+                format!("{e}\n\nDetails:\n{details}")
+            });
         }
         std::process::exit(1);
     }
@@ -45,9 +51,7 @@ fn run() -> Result<()> {
     if args == ["--provision-worker"] {
         native::provision_worker()
             .context("provision isolated worker access for this executable")?;
-        println!(
-            "Worker access provisioned for this executable. Normal launches do not modify its permissions."
-        );
+        println!("Audio decoder access is ready for this executable.");
         return Ok(());
     }
     if args.iter().any(|s| s == "--help") {
@@ -58,12 +62,11 @@ fn run() -> Result<()> {
             return Ok(());
         }
         println!(
-            "iPhone Air Mirror\n  --provision-worker provision restricted worker access for this EXE, then exit\n  --ui-test           silent native UI and GPU tests\n  --ui-artwork PATH   export generated UI only; no audio endpoint or receiver\n  --self-test         full media tests, including an audible test tone\n  --ui-test-dir PATH  with --ui-test or --self-test, render idle/control artwork diagnostics\n  --ui-preview        synthetic video preview; no discovery or network\n  --no-discovery      run without DNS-SD (local integration tests)\n  --fps N            request 30 or 60 fps (default: 60)\n  --latency-ms N     advertised output latency, 60..250 ms (default: 80)\n  --resolution N     request 1080, 1440 or 2160 lines (default: highest native support)\n  --display-width N  display width hint override, even pixels\n  --bind IP           bind a specific local IPv4 address (default: 0.0.0.0)\n  --port PORT         control port (default: 7000)\n  --seconds N         stop after N seconds (validation)\n  --data-dir PATH     receiver data (default: writable EXE/local, otherwise LOCALAPPDATA/iPhone Air Mirror)\n  --mute              start receiver muted (M or speaker toggles sound)\n  --hidden            hide window during automated validation\n\nWindow: drag to move; bottom-right resize; 0 default size; C hide/show controls; M mute; Up/Down volume; F11 fullscreen; D disconnect; Escape leaves fullscreen/disconnects; close exits."
+            "iPhone Air Mirror\n  --provision-worker provision restricted worker access for this EXE, then exit\n  --ui-test           silent native UI and GPU tests\n  --ui-artwork PATH   export generated UI only; no audio endpoint or receiver\n  --self-test         full media tests, including an audible test tone\n  --ui-test-dir PATH  with --ui-test or --self-test, render idle/control artwork diagnostics\n  --ui-preview        synthetic video preview; no discovery or network\n  --no-discovery      run without DNS-SD (local integration tests)\n  --fps N            request 30 or 60 fps (default: 60)\n  --latency-ms N     advertised output latency, 60..250 ms (default: 80)\n  --resolution N     request 1080, 1440 or 2160 lines (default: highest native support)\n  --display-width N  display width hint override, even pixels\n  --bind IP           bind a specific local IPv4 address (default: 0.0.0.0)\n  --port PORT         control port (default: 7000)\n  --seconds N         stop after N seconds (validation)\n  --data-dir PATH     receiver data (default: a \"local\" folder beside the EXE if present, otherwise LOCALAPPDATA/iPhone Air Mirror)\n  --mute              start receiver muted (M or speaker toggles sound)\n  --hidden            hide window during automated validation\n\nWindow: drag to move; bottom-right resize; 0 default size; C hide/show controls; M mute; Up/Down volume; T keep on top; F11 fullscreen; D disconnect; Escape leaves fullscreen/disconnects; close exits."
         );
         return Ok(());
     }
-    // Decode-only builds remain incapable of opening a receiver. A separately
-    // packaged FFmpeg candidate requires its own physical acceptance evidence.
+    // Decode-only builds remain incapable of opening a receiver.
     ensure_experimental_launch_allowed()?;
     if args.first().is_some_and(|arg| arg == "--ui-artwork") {
         anyhow::ensure!(
@@ -92,11 +95,7 @@ fn run() -> Result<()> {
     let mut silent_probe = false;
     let mut preview = false;
     let mut ui_test_dir = None;
-    let mut explicit_data = false;
-    let mut data = std::env::current_exe()?
-        .parent()
-        .context("executable directory")?
-        .join("local");
+    let mut explicit_data = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -158,8 +157,9 @@ fn run() -> Result<()> {
             }
             "--data-dir" => {
                 i += 1;
-                data = PathBuf::from(args.get(i).context("--data-dir requires path")?);
-                explicit_data = true;
+                explicit_data = Some(PathBuf::from(
+                    args.get(i).context("--data-dir requires path")?,
+                ));
             }
             "--no-discovery" => advertise = false,
             "--hidden" => hidden = true,
@@ -186,8 +186,24 @@ fn run() -> Result<()> {
     );
     anyhow::ensure!(!(preview && probe), "choose --self-test or --ui-preview");
     anyhow::ensure!(bind.is_ipv4(), "--bind requires a local IPv4 address");
+    let receiving = !probe && !preview;
+    // Validation runs are hidden or local and may overlap a normal receiver.
+    if receiving && !hidden && advertise && !native::single_instance() {
+        return Ok(());
+    }
+    let data = if receiving {
+        data_directory(explicit_data)?
+    } else {
+        PathBuf::new()
+    };
+    let window_state = data.join("window.txt");
+    let saved = (receiving && !hidden)
+        .then(|| settings::load_window(&window_state))
+        .flatten();
     let startup = std::time::Instant::now();
-    let app = native::App::open(hidden || probe).context("native video/audio startup")?;
+    let app = native::App::open(hidden || probe, saved.as_ref()).context(
+        "Windows couldn't start hardware video. Update your graphics driver, then try again.",
+    )?;
     let native_ms = startup.elapsed().as_secs_f64() * 1000.0;
     if preview {
         app.title("iPhone Air Mirror — synthetic UI preview (no network)");
@@ -243,20 +259,18 @@ fn run() -> Result<()> {
         app.hevc_available(),
     )?
     .with_fps(fps)?;
-    if !explicit_data && !writable_directory(&data) {
-        data = PathBuf::from(std::env::var_os("LOCALAPPDATA").context(
-            "LOCALAPPDATA is required when the executable directory is read-only; use --data-dir",
-        )?)
-        .join("iPhone Air Mirror");
-        anyhow::ensure!(
-            writable_directory(&data),
-            "iPhone Air Mirror data directory is not writable; choose --data-dir"
-        );
-    }
-    if let Some(width) = display_width {
-        profile = profile.with_display_width(width)?;
-    } else if let Some(aspect) = settings::load_display_aspect(&data.join("display-aspect.txt"))? {
-        profile = profile.with_display_width(aspect.width_for(profile.height)?)?;
+    let width = match display_width {
+        Some(width) => width,
+        None => settings::load_display_aspect(&data.join("display-aspect.txt"))?
+            .unwrap_or(settings::DisplayAspect::IPHONE)
+            .width_for(profile.height)?,
+    };
+    profile = profile.with_display_width(width)?;
+    // A copied or extracted executable lacks the codec worker's read/execute
+    // grant. Add only that, once; an existing grant is never rewritten. A refusal
+    // surfaces below, where the worker itself fails to start.
+    if let Err(error) = native::provision_worker() {
+        eprintln!("codec worker access: {error:#}");
     }
     let mut receiver = runtime::ReceiverApp::new(
         &data,
@@ -275,7 +289,38 @@ fn run() -> Result<()> {
         "iPhone Air Mirror ready. Select it in iPhone Control Center > Screen Mirroring.\nLog: {}",
         data.join("receiver.log").display()
     );
-    receiver.run(&app, seconds)
+    let result = receiver.run(&app, seconds);
+    if !hidden && let Err(error) = settings::save_window(&window_state, &app.preferences()) {
+        receiver
+            .shared
+            .log(&format!("window state not saved: {error}"));
+    }
+    result
+}
+/// Portable copies carry a `local` folder. Everything else uses the profile, so
+/// shortcuts and taskbar pins share one identity.
+fn data_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let executable = std::env::current_exe()?;
+    let directory = executable.parent().context("executable directory")?;
+    let portable = directory.join("local");
+    // Setup marks its folder. A beta may have left a `local` folder in there.
+    let installed = directory.join("installation-owner.txt").is_file();
+    if !installed && portable.is_dir() && writable_directory(&portable) {
+        return Ok(portable);
+    }
+    let path = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").context("Your Windows profile folder is unavailable.")?,
+    )
+    .join("iPhone Air Mirror");
+    anyhow::ensure!(
+        writable_directory(&path),
+        "iPhone Air Mirror can't write to {}.",
+        path.display()
+    );
+    Ok(path)
 }
 fn ensure_experimental_launch_allowed() -> Result<()> {
     anyhow::ensure!(

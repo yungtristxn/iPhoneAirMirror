@@ -1,5 +1,6 @@
-//! Read-only, bounded local display geometry. This is an advisory request, not a
-//! crop, an orientation override, or automatically learned sender metadata.
+//! Bounded local settings: an advisory display shape and the saved window state.
+//! The shape is not a crop, an orientation override or learned sender metadata.
+use crate::native::Preferences;
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Read, path::Path};
 
@@ -11,6 +12,11 @@ pub struct DisplayAspect {
     height: u32,
 }
 impl DisplayAspect {
+    /// Matches current full-screen iPhones closely enough to avoid side bars.
+    pub const IPHONE: Self = Self {
+        width: 994,
+        height: 2160,
+    };
     fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(
             bytes.len() <= MAX_ASPECT_BYTES,
@@ -89,6 +95,60 @@ pub fn load_display_aspect(path: &Path) -> Result<Option<DisplayAspect>> {
     Ok(Some(read_display_aspect(file)?))
 }
 
+const MAX_WINDOW_BYTES: u64 = 256;
+fn parse_window(text: &str) -> Option<Preferences> {
+    let values = text
+        .split_ascii_whitespace()
+        .map(|field| field.parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let [volume, collapsed, topmost, sized, left, top, right, bottom] = values[..] else {
+        return None;
+    };
+    let flag = |value| matches!(value, 0 | 1);
+    let reachable = |value: i32| value.unsigned_abs() <= 1_000_000;
+    ((1..=100).contains(&volume)
+        && [collapsed, topmost, sized].into_iter().all(flag)
+        && [left, top, right, bottom].into_iter().all(reachable))
+    .then_some(Preferences {
+        volume,
+        collapsed,
+        topmost,
+        sized,
+        placed: 1,
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+/// Missing or damaged state means defaults; it must never block startup.
+pub fn load_window(path: &Path) -> Option<Preferences> {
+    let mut text = String::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_WINDOW_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    parse_window(&text)
+}
+pub fn save_window(path: &Path, saved: &Preferences) -> std::io::Result<()> {
+    let text = format!(
+        "{} {} {} {} {} {} {} {}\n",
+        saved.volume,
+        saved.collapsed,
+        saved.topmost,
+        saved.sized,
+        saved.left,
+        saved.top,
+        saved.right,
+        saved.bottom
+    );
+    // Replace in one step so an interrupted write keeps the previous state.
+    let partial = path.with_extension("tmp");
+    std::fs::write(&partial, text)?;
+    std::fs::rename(partial, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +177,39 @@ mod tests {
             assert!(DisplayAspect::parse(invalid).is_err());
         }
         assert!(DisplayAspect::parse(b"48 3840").is_ok());
+    }
+    #[test]
+    fn window_state_round_trips_and_rejects_damage() {
+        let path =
+            std::env::temp_dir().join(format!("airmirror-window-{}.txt", std::process::id()));
+        let saved = Preferences {
+            volume: 85,
+            collapsed: 1,
+            topmost: 0,
+            sized: 1,
+            placed: 1,
+            left: -1200,
+            top: 40,
+            right: -800,
+            bottom: 900,
+        };
+        save_window(&path, &saved).unwrap();
+        save_window(&path, &saved).unwrap();
+        assert_eq!(load_window(&path), Some(saved));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_window(&path), None);
+        for invalid in [
+            "",
+            "85 1 0 1 0 0 10",
+            "85 1 0 1 0 0 10 10 10",
+            "0 0 0 0 0 0 10 10",
+            "101 0 0 0 0 0 10 10",
+            "50 2 0 0 0 0 10 10",
+            "50 0 0 0 -2147483648 0 10 10",
+            "50 0 0 0 x 0 10 10",
+        ] {
+            assert_eq!(parse_window(invalid), None, "{invalid}");
+        }
     }
     #[test]
     fn aspect_scaling_rounds_to_nearest_even_without_changing_height() {

@@ -12,6 +12,7 @@
 #include "phone_accessibility.h"
 using namespace Gdiplus;
 namespace {
+constexpr CLSID png_encoder={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0x00,0x00,0xf8,0x1e,0xf3,0x2e}};
 constexpr DWORD WINDOW_STYLE=WS_POPUP|WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX;
 constexpr int PALETTE_WIDTH=control_layout::rail_width, BODY_HEIGHT=control_layout::height-20, FLYOUT_WIDTH=212, FLYOUT_SPACE=224;
 constexpr UINT_PTR HIDE_VOLUME=1;
@@ -28,7 +29,7 @@ StatusCardSize status_card_size(RECT phone,RECT work,float scale){
     // Keep a narrow phone's status card clear of its external control rail.
     const int width=std::min({int(340*scale),std::max(1,int(phone.right-phone.left)-int(12*scale)),int(work.right-work.left)});
     const bool compact=width<240*scale;
-    return {width,std::min(int((compact?244:218)*scale),int(work.bottom-work.top)),compact};
+    return {width,std::min(int((compact?196:138)*scale),int(work.bottom-work.top)),compact};
 }
 struct PalettePlacement {int x,y,width,height,rail,arrow,flyout;bool right,popup;};
 PalettePlacement palette_placement(RECT phone,RECT work,float s,bool collapsed,bool popup,bool fullscreen){
@@ -49,7 +50,7 @@ PalettePlacement palette_placement(RECT phone,RECT work,float s,bool collapsed,b
     // Only the neither-side-fits fallback may move the rail when opening a flyout.
     return {panel_x,y,width,height,offset+(right?0:PALETTE_WIDTH-76),offset+(collapsed?18:right?84:PALETTE_WIDTH-84),extend_right?PALETTE_WIDTH+2:10,right,popup};
 }
-constexpr wchar_t const* labels[]={L"Mute / unmute (M) — hover for volume",L"Restore default size (0)",L"Fullscreen (F11)",L"Close iPhone Air Mirror (Alt+F4)",L"Hide controls (C)"};
+constexpr wchar_t const* labels[]={L"Mute (M)",L"Default size (0)",L"Fullscreen (F11)",L"Close (Alt+F4)",L"Hide controls (C)"};
 RECT work_area(HWND hwnd){MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi);return mi.rcWork;}
 }
 // One bounded backing bitmap, owned and released on the UI thread. Moving the
@@ -133,6 +134,30 @@ HRESULT PhoneShell::create(HANDLE wake,bool hidden){
     HWND result=ready.get();return result&&palette_&&tooltip_&&status_panel_?initial_paint_:E_FAIL;
 }
 void PhoneShell::show(){PostMessageW(window,WM_SHOW,0,0);}
+void PhoneShell::restore(const ShellPreferences& saved){SendMessageW(window,WM_PREFERENCES,1,reinterpret_cast<LPARAM>(&saved));}
+ShellPreferences PhoneShell::preferences() const {ShellPreferences result;SendMessageW(window,WM_PREFERENCES,0,reinterpret_cast<LPARAM>(&result));return result;}
+void PhoneShell::apply_preferences(const ShellPreferences& saved){
+    if(saved.volume>0&&saved.volume<=100)set_volume(float(saved.volume)/100);
+    controls_collapsed_=saved.collapsed!=0;
+    const RECT wanted{saved.left,saved.top,saved.right,saved.bottom};
+    const int64_t width=int64_t(wanted.right)-wanted.left,height=int64_t(wanted.bottom)-wanted.top;
+    // A monitor may be gone since the last run. Never restore out of reach.
+    if(saved.placed&&width>=100&&height>=100&&width<=8192&&height<=8192&&MonitorFromRect(&wanted,MONITOR_DEFAULTTONULL)){
+        SetWindowPos(window,nullptr,wanted.left,wanted.top,int(width),int(height),SWP_NOZORDER|SWP_NOACTIVATE);
+        if(saved.sized){
+            const RECT fitted=fitted_rect(wanted);user_sized_=true;
+            SetWindowPos(window,nullptr,fitted.left,fitted.top,fitted.right-fitted.left,fitted.bottom-fitted.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        }else default_size();
+    }
+    set_topmost(saved.topmost!=0);place_palette();
+}
+void PhoneShell::set_topmost(bool enabled){
+    topmost_=enabled;SetWindowPos(window,enabled?HWND_TOPMOST:HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+}
+void PhoneShell::close(){
+    // Hide at once; discovery and session cleanup finish in the background.
+    quit=true;ShowWindow(window,SW_HIDE);place_palette();signal();
+}
 void PhoneShell::update_icons(){
     UINT dpi=GetDpiForWindow(window);auto instance=GetModuleHandleW(nullptr);
     auto load=[&](int metric){int size=GetSystemMetricsForDpi(metric,dpi);return static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(IDI_AIRMIRRORLITE),IMAGE_ICON,size,size,LR_DEFAULTCOLOR));};
@@ -143,13 +168,19 @@ void PhoneShell::update_icons(){
 void PhoneShell::shutdown(){if(thread_.joinable()){if(window)PostMessageW(window,WM_SHUTDOWN,0,0);thread_.join();}window=nullptr;}
 void PhoneShell::set_title(const std::wstring& title){SetWindowTextW(window,title.c_str());}
 std::wstring PhoneShell::status_message() const {std::lock_guard<std::mutex> lock(status_mutex_);return status_reason_;}
-void PhoneShell::set_status(int kind,const std::wstring& message){
-    if(kind<0||kind>6)return;
+std::wstring PhoneShell::status_title() const {
+    std::lock_guard<std::mutex> lock(status_mutex_);if(!status_title_.empty())return status_title_;
+    return status==3?L"Reconnecting":status==5?L"Receiver stopped":L"Mirroring stopped";
+}
+void PhoneShell::set_status(int kind,const std::wstring& message,const wchar_t* title){
+    if(kind<0||kind>9)return;
+    if(kind<3)idle_notice=0;else if(kind>6){idle_notice=kind-6;kind=0;}
     {std::lock_guard<std::mutex> lock(status_mutex_);
         const int current=status;
-        if(kind==6){status=has_video?2:0;status_reason_.clear();}
-        else if((current==5&&kind<3)||(current==4&&kind<2))return;
-        else{status=kind;status_reason_.clear();for(wchar_t c:message){if(status_reason_.size()==256)break;status_reason_.push_back(c>=32&&c!=127?c:L' ');}if(kind==4||kind==5)error_generation_=source_generation_;}
+        if(kind==6){status=has_video?2:0;status_reason_.clear();status_dismissed=true;}
+        // An unavailable device outranks the session error it caused.
+        else if((current==5&&(kind<3||kind==4))||(current==4&&kind<2)){}
+        else{status=kind;status_title_=title?title:L"";status_reason_.clear();for(wchar_t c:message){if(status_reason_.size()==256)break;status_reason_.push_back(c>=32&&c!=127?c:L' ');}if(kind==4||kind==5)error_generation_=source_generation_;}
     }
     signal();PostMessageW(window,WM_REFRESH,0,0);
 }
@@ -225,7 +256,7 @@ void PhoneShell::toggle_mute(){
     paint_palette();if(wake_)SetEvent(wake_);
 }
 void PhoneShell::invoke(int button){
-    if(button==0)toggle_mute();else if(button==1)default_size();else if(button==2)toggle_fullscreen();else if(button==3){quit=true;if(wake_)SetEvent(wake_);}else if(button==4)toggle_controls();
+    if(button==0)toggle_mute();else if(button==1)default_size();else if(button==2)toggle_fullscreen();else if(button==3)close();else if(button==4)toggle_controls();
     if(accessibility_&&button>=0&&button<=4)accessibility_->invoked(button+1);
 }
 void PhoneShell::toggle_controls(){
@@ -260,33 +291,37 @@ void PhoneShell::place_palette(){
     if(!hidden_&&IsWindowVisible(window)&&!IsIconic(window))ShowWindow(palette_,SW_SHOWNOACTIVATE);else ShowWindow(palette_,SW_HIDE);
     paint_status_panel();
 }
-void PhoneShell::paint_status_panel(){
-    if(!status_panel_||!status_surface_)return;
-    const int kind=status;const auto reason=status_message();
-    if(kind<3){ShowWindow(status_panel_,SW_HIDE);accessibility_changed();return;}
+HRESULT PhoneShell::paint_status_panel(const wchar_t* diagnostic_path){
+    if(!status_panel_||!status_surface_)return E_UNEXPECTED;
+    const int kind=status;const auto reason=status_message(),title=status_title();
+    if(kind<3){ShowWindow(status_panel_,SW_HIDE);accessibility_changed();return S_OK;}
     const float s=dpi_scale();RECT phone,area=work_area(window);GetWindowRect(window,&phone);
     const auto card=status_card_size(phone,area,s);const int width=card.width,height=card.height;
     const int x=std::clamp<LONG>((phone.left+phone.right-width)/2,area.left,std::max(area.left,area.right-width));
     const int y=std::clamp<LONG>((phone.top+phone.bottom-height)/2,area.top,std::max(area.top,area.bottom-height));
-    auto& surface=*status_surface_;const bool changed=surface.width!=width||surface.height!=height||painted_status_!=reason||painted_status_kind_!=kind;
+    auto& surface=*status_surface_;const bool changed=surface.width!=width||surface.height!=height||painted_status_!=reason||painted_title_!=title||painted_status_kind_!=kind;
     if(changed&&SUCCEEDED(surface.resize(width,height))){
-        RECT bounds{0,0,width,height};HBRUSH brush=CreateSolidBrush(RGB(30,32,38));FillRect(surface.memory,&bounds,brush);DeleteObject(brush);
+        RECT bounds{0,0,width,height};HBRUSH brush=CreateSolidBrush(RGB(32,32,32));FillRect(surface.memory,&bounds,brush);DeleteObject(brush);
         SetBkMode(surface.memory,TRANSPARENT);
         auto label=[&](const std::wstring& value,int top,int bottom,int size,int weight,COLORREF color){
             HFONT font=CreateFontW(-int(size*s),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
             auto old=SelectObject(surface.memory,font);SetTextColor(surface.memory,color);RECT text{int(18*s),int(top*s),width-int(18*s),int(bottom*s)};
             DrawTextW(surface.memory,value.c_str(),int(value.size()),&text,DT_WORDBREAK|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(surface.memory,old);DeleteObject(font);
         };
-        label(kind==3?L"Restoring playback":kind==5?L"Receiver unavailable":L"Connection needs attention",18,card.compact?66:48,card.compact?15:17,FW_SEMIBOLD,RGB(244,245,248));
-        label(reason.empty()?L"Playback could not continue.":reason,card.compact?76:54,card.compact?176:158,12,FW_NORMAL,RGB(219,223,232));
-        label(kind==3?L"Please wait. Your connection will recover if possible.":kind==5?L"Close and reopen iPhone Air Mirror to retry.":L"Press Escape to dismiss, then reconnect your iPhone.",card.compact?186:168,card.compact?234:208,11,FW_NORMAL,RGB(161,179,207));
+        label(title,18,card.compact?62:44,card.compact?15:17,FW_SEMIBOLD,RGB(230,230,230));
+        label(reason,card.compact?66:50,card.compact?150:102,13,FW_NORMAL,RGB(200,200,200));
+        const wchar_t* next=kind==4?L"Press Esc to dismiss.":kind==5&&title==L"Receiver stopped"?L"Close and reopen the app.":L"";
+        label(next,card.compact?152:106,card.compact?184:126,12,FW_NORMAL,RGB(163,163,163));
         auto pixels=static_cast<uint32_t*>(surface.pixels);for(int i=0;i<width*height;++i)pixels[i]|=0xff000000;
         SIZE size{width,height};POINT zero{};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        if(UpdateLayeredWindow(status_panel_,nullptr,nullptr,&size,surface.memory,&zero,0,&blend,ULW_ALPHA)){painted_status_=reason;painted_status_kind_=kind;}
+        if(UpdateLayeredWindow(status_panel_,nullptr,nullptr,&size,surface.memory,&zero,0,&blend,ULW_ALPHA)){painted_status_=reason;painted_title_=title;painted_status_kind_=kind;}
         HRGN region=CreateRoundRectRgn(0,0,width+1,height+1,int(24*s),int(24*s));if(region&&!SetWindowRgn(status_panel_,region,FALSE))DeleteObject(region);
     }
+    if(diagnostic_path){
+        Bitmap bitmap(width,height,width*4,PixelFormat32bppPARGB,static_cast<BYTE*>(surface.pixels));if(bitmap.Save(diagnostic_path,&png_encoder,nullptr)!=Ok)return E_FAIL;
+    }
     SetWindowPos(status_panel_,HWND_TOP,x,y,width,height,SWP_NOACTIVATE);
-    ShowWindow(status_panel_,!hidden_&&IsWindowVisible(window)&&!IsIconic(window)?SW_SHOWNOACTIVATE:SW_HIDE);accessibility_changed();
+    ShowWindow(status_panel_,!hidden_&&IsWindowVisible(window)&&!IsIconic(window)?SW_SHOWNOACTIVATE:SW_HIDE);accessibility_changed();return S_OK;
 }
 int PhoneShell::button_at(POINT p) const {
     float s=dpi_scale(),x=p.x/s-rail_x_,y=p.y/s;
@@ -329,8 +364,7 @@ HRESULT PhoneShell::paint_palette(const wchar_t* diagnostic_path,float diagnosti
     surface.valid=false;result=painter_->draw(surface.memory,artwork);
     if(SUCCEEDED(result))++surface.draws;
     if(SUCCEEDED(result)&&diagnostic_path){
-        static const CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0x00,0x00,0xf8,0x1e,0xf3,0x2e}};
-        Bitmap bitmap(width,height,width*4,PixelFormat32bppPARGB,static_cast<BYTE*>(surface.pixels));if(bitmap.Save(diagnostic_path,&png,nullptr)!=Ok)result=E_FAIL;
+        Bitmap bitmap(width,height,width*4,PixelFormat32bppPARGB,static_cast<BYTE*>(surface.pixels));if(bitmap.Save(diagnostic_path,&png_encoder,nullptr)!=Ok)result=E_FAIL;
     }
     if(SUCCEEDED(result)&&!diagnostic_path){SIZE size{width,height};POINT source{};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
         if(!UpdateLayeredWindow(palette_,nullptr,nullptr,&size,surface.memory,&source,0,&blend,ULW_ALPHA))result=HRESULT_FROM_WIN32(GetLastError());
@@ -338,16 +372,18 @@ HRESULT PhoneShell::paint_palette(const wchar_t* diagnostic_path,float diagnosti
     update_tooltips();accessibility_changed();return result;
 }
 void PhoneShell::menu(POINT screen){
-    HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,1,L"Default size\t0");AppendMenuW(menu,MF_STRING,2,L"Fullscreen\tF11");AppendMenuW(menu,MF_STRING,3,L"Disconnect\tD");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);AppendMenuW(menu,MF_STRING,4,L"Close\tAlt+F4");
+    const bool connected=has_video||status==1;
+    HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,1,L"Default size\t0");AppendMenuW(menu,MF_STRING|(fullscreen?MF_CHECKED:0),2,L"Fullscreen\tF11");AppendMenuW(menu,MF_STRING|(topmost_?MF_CHECKED:0),5,L"Keep on top\tT");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);AppendMenuW(menu,MF_STRING|(connected?0:MF_GRAYED),3,L"Disconnect\tD");AppendMenuW(menu,MF_STRING,4,L"Close\tAlt+F4");
     UINT action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,screen.x,screen.y,0,window,nullptr);DestroyMenu(menu);
-    if(action==1)default_size();if(action==2)toggle_fullscreen();if(action==3){disconnect=true;signal();}if(action==4){quit=true;signal();}
+    if(action==1)default_size();if(action==2)toggle_fullscreen();if(action==3){disconnect=true;signal();}if(action==4)close();if(action==5)set_topmost(!topmost_);
 }
 void PhoneShell::accessibility_changed(){if(accessibility_)accessibility_->changed();}
 LRESULT PhoneShell::accessibility_request(AccessibilityRequest& request){
     if(request.id<0||request.id>=9){request.result=E_INVALIDARG;return 0;}
     if(request.operation==AccessibilityRequest::Snapshot){
         auto& s=request.snapshot;s.window=window;s.palette=palette_;s.status_window=status_panel_;s.collapsed=controls_collapsed_;s.muted=muted;s.fullscreen=fullscreen;s.volume=volume*100;
-        s.focus=keyboard_focus_>=0?keyboard_focus_+1:0;s.window_focused=GetFocus()==window;s.status=status;s.reason=status_message();
+        s.focus=keyboard_focus_>=0?keyboard_focus_+1:0;s.window_focused=GetFocus()==window;s.status=status;s.reason=status>=3?status_title()+L". "+status_message():L"";
         GetWindowRect(window,&s.bounds[0]);RECT palette{};if(palette_)GetWindowRect(palette_,&palette);const float scale=dpi_scale();
         const bool shown=!hidden_&&IsWindowVisible(window)&&!IsIconic(window);s.visible[0]=shown;s.bounds[8]=palette;s.visible[8]=shown;
         for(int id=1;id<=4;++id){s.bounds[id]={palette.left+int((rail_x_+control_layout::button_left)*scale),palette.top+int(control_layout::row_top(id-1)*scale),palette.left+int((rail_x_+control_layout::button_right)*scale),palette.top+int(control_layout::row_bottom(id-1)*scale)};s.visible[id]=shown&&!controls_collapsed_;}
@@ -381,7 +417,11 @@ LRESULT CALLBACK PhoneShell::main_proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_SETFOCUS:case WM_KILLFOCUS:a->accessibility_changed();break;
     case WM_SHOW:a->hidden_=false;ShowWindow(h,SW_SHOW);a->place_palette();return 0;
     case WM_ACTIVATEAPP:if(!wp)a->dismiss_volume();break;
-    case WM_CLOSE:a->quit=true;a->signal();return 0;
+    case WM_PREFERENCES:{if(!lp)return 0;if(wp){a->apply_preferences(*reinterpret_cast<const ShellPreferences*>(lp));return 1;}
+        auto& saved=*reinterpret_cast<ShellPreferences*>(lp);RECT r;if(a->fullscreen)r=a->restore_;else if(IsIconic(h)){WINDOWPLACEMENT placement{sizeof(placement)};GetWindowPlacement(h,&placement);r=placement.rcNormalPosition;MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi);OffsetRect(&r,mi.rcWork.left-mi.rcMonitor.left,mi.rcWork.top-mi.rcMonitor.top);}else GetWindowRect(h,&r);
+        saved={std::clamp(int(std::round((a->volume>0?a->volume.load():a->last_nonzero_)*100)),1,100),a->controls_collapsed_,a->topmost_,a->user_sized_,1,r.left,r.top,r.right,r.bottom};return 1;}
+    case WM_ENDSESSION:if(wp)a->close();return 0; // Sign-out, shutdown or an upgrade.
+    case WM_CLOSE:a->close();return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{PAINTSTRUCT paint;BeginPaint(h,&paint);EndPaint(h,&paint);a->signal();return 0;}
     case WM_SIZE:a->shape_window();a->place_palette();a->signal();return 0;
@@ -432,6 +472,7 @@ LRESULT CALLBACK PhoneShell::main_proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         if(wp==VK_F11 && !(lp&(1LL<<30))){a->toggle_fullscreen();return 0;}
         if(wp=='M' && !(lp&(1LL<<30))){a->toggle_mute();return 0;}
         if(wp=='C'&&!(lp&(1LL<<30))){a->toggle_controls();return 0;}
+        if(wp=='T'&&!(lp&(1LL<<30))){a->set_topmost(!a->topmost_);return 0;}
         if(wp=='0'||wp==VK_NUMPAD0){a->default_size();return 0;}
         if(wp==VK_UP||wp==VK_DOWN){const float step=a->keyboard_focus_==5?.01f:.05f;a->set_volume(a->volume+(wp==VK_UP?step:-step));return 0;}
         if(a->keyboard_focus_==5&&(wp==VK_HOME||wp==VK_END||wp==VK_PRIOR||wp==VK_NEXT)){a->set_volume(wp==VK_HOME?0:wp==VK_END?1:a->volume+(wp==VK_PRIOR?.1f:-.1f));return 0;}
@@ -478,7 +519,7 @@ LRESULT CALLBACK PhoneShell::palette_proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         a->wheel_delta_+=GET_WHEEL_DELTA_WPARAM(wp);
         const int steps=a->wheel_delta_/WHEEL_DELTA;a->wheel_delta_%=WHEEL_DELTA;
         if(steps)a->set_volume(a->volume+steps*.05f);return 0;}
-    case WM_CLOSE:a->quit=true;a->signal();return 0;
+    case WM_CLOSE:a->close();return 0;
     }
     return DefWindowProcW(h,msg,wp,lp);
 }

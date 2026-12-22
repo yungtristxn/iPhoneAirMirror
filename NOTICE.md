@@ -9,11 +9,11 @@ replace the copyright notices or license choices of imported components.
 iPhone Air Mirror is provided without warranty, including implied warranties of
 merchantability or fitness for a particular purpose.
 
-Source-complete candidate packages use the FFmpeg AAC backend, not FDK AAC. It contains the
-application's matching source, pinned FFmpeg source, locked Rust dependency
-sources, build instructions and third-party notices. Keep those materials with
-the application when sharing it. No proprietary-code excerpt from protocol
-research is included in the application or this source package.
+Releases use the FFmpeg AAC backend, not FDK AAC. Each release publishes a source
+ZIP beside the application: matching application source, pinned FFmpeg source,
+locked Rust dependency sources and build instructions. BUILD.json names it by
+hash. Share that ZIP, or a link to it, together with the application. No
+proprietary-code excerpt from protocol research is included in either.
 
 The older FDK-linked executable remains a local fallback. This project license
 does not resolve its PlayFair/FDK license incompatibility or authorize packaging

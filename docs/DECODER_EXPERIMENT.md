@@ -60,7 +60,7 @@ scripts/ffmpeg-pins.json. Archive SHA256:
 Recorded signature fingerprint: FCF986EA15E6E293A5644F10B4322F04D67658D8.
 
 Only native AAC, avcodec and avutil are enabled: no other codecs, network,
-formats, programs, external/nonfree/GPL options. The x64/MD recipe uses pinned
+formats, programs, external/nonfree/GPL options. The x64/MT recipe uses pinned
 local Clang-CL/NASM tooling. Fresh archive hashes can differ; byte-identical
 reproducibility is not claimed. Manifests record actual hashes. FFmpeg builds
 do not compile/link FDK.

@@ -26,6 +26,8 @@ finally { [void][AirMirrorWorkerSid]::FreeSid($sidPointer) }
 # Mutate only the disposable test executable, never the source EXE or a parent ACL.
 $acl = Get-Acl -LiteralPath $copy
 $acl.PurgeAccessRules($workerSid)
+$deny = [Security.AccessControl.FileSystemAccessRule]::new($workerSid,'ExecuteFile','Deny')
+$acl.AddAccessRule($deny)
 Set-Acl -LiteralPath $copy -AclObject $acl
 
 function Invoke-Receiver([string]$Label, [string[]]$ReceiverArguments) {
@@ -40,10 +42,18 @@ function Invoke-Receiver([string]$Label, [string[]]$ReceiverArguments) {
 }
 
 $launch = @('--hidden','--no-discovery','--bind','127.0.0.1','--port','0','--seconds','1','--data-dir',('"' + (Join-Path $data 'state') + '"'))
-$missing = Invoke-Receiver 'missing-grant' $launch
-if ($missing.exitCode -eq 0 -or $missing.stderr -notmatch 'provision-worker') { throw 'Missing worker grant was not rejected with deployment guidance' }
-$prepared = Invoke-Receiver 'provision' @('--provision-worker')
-if ($prepared.exitCode -ne 0) { throw ('Worker provisioning failed: ' + $prepared.stderr) }
+# An explicit denial stays in force: no launch may bypass or remove it.
+$denied = (Get-Acl -LiteralPath $copy).Sddl
+$refused = Invoke-Receiver 'denied' $launch
+if ($refused.exitCode -eq 0 -or $refused.stderr -notmatch 'audio decoder') { throw 'A denied worker was not rejected with guidance' }
+if ((Get-Acl -LiteralPath $copy).Sddl -ne $denied) { throw 'A refused launch changed the executable DACL' }
+$acl = Get-Acl -LiteralPath $copy
+$acl.PurgeAccessRules($workerSid)
+Set-Acl -LiteralPath $copy -AclObject $acl
+$first = Invoke-Receiver 'first-launch' $launch
+if ($first.exitCode -ne 0) { throw ('First launch did not prepare its worker: ' + $first.stderr) }
+$added = @((Get-Acl -LiteralPath $copy).Access | Where-Object { $_.IdentityReference.Value -eq $workerSid.Value -or $_.IdentityReference.Value -match 'AirMirrorLite' })
+if ($added.Count -ne 1 -or $added[0].AccessControlType -ne 'Allow' -or ($added[0].FileSystemRights -band [Security.AccessControl.FileSystemRights]::Write)) { throw 'First launch added more than one read/execute worker grant' }
 $before = (Get-Acl -LiteralPath $copy).Sddl
 foreach ($iteration in 1..2) {
     $normal = Invoke-Receiver "normal-$iteration" $launch
@@ -54,7 +64,7 @@ $repeat = Invoke-Receiver 'provision-repeat' @('--provision-worker')
 if ($repeat.exitCode -ne 0 -or (Get-Acl -LiteralPath $copy).Sddl -ne $before) { throw 'Provisioning was not idempotent' }
 @{
     executable=$Executable; sha256=(Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
-    missingGrantRejected=$true; normalLaunches=2; normalLaunchDaclUnchanged=$true; provisioningIdempotent=$true
+    deniedGrantRespected=$true; firstLaunchPrepares=$true; normalLaunches=2; normalLaunchDaclUnchanged=$true; provisioningIdempotent=$true
     evidence='Silent owned-copy deployment checks. Does not simulate a separate administrator owner or a different Windows system directory.'
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'result.json') -Encoding utf8
-Write-Output "PASS: missing worker grant rejected; explicit provisioning succeeds; two normal launches leave DACL unchanged. Evidence: $data"
+Write-Output "PASS: denied worker stays denied; first launch adds one read/execute grant; later launches leave the DACL unchanged. Evidence: $data"

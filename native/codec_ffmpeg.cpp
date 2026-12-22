@@ -1,4 +1,4 @@
-// Experimental replacement for codec.cpp, selected only by the FFmpeg build feature.
+// AAC decoder bridge for the FFmpeg build feature.
 // No demuxer, parser, resampler, file or network API is used here. This runs in the
 // existing capability-free, 256-MiB codec worker. Backend selection is build-time.
 extern "C" {
@@ -152,7 +152,7 @@ struct Decoder {
 }
 
 extern "C" {
-const char* am_aac_backend() { return "ffmpeg-native-aac-experimental"; }
+const char* am_aac_backend() { return "ffmpeg-native-aac"; }
 const char* am_aac_last_error(void* handle) {
     return handle ? static_cast<Decoder*>(handle)->error : open_error;
 }

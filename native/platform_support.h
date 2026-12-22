@@ -29,7 +29,8 @@ static bool select_lan_candidate(const std::vector<LanCandidate>& candidates,
 // This preflight recognizes an existing grant for the specific worker identity.
 // CreateProcess still performs the complete Windows access check, including
 // parent-directory access and other token groups. Never weaken a denied launch.
-static bool worker_acl_grants_execute(PACL acl,PSID sid) {
+static bool worker_acl_grants_execute(PACL acl,PSID sid,bool* denied=nullptr) {
+    if(denied)*denied=true; // Cleared only after a complete, readable ACL shows no denial.
     if(!acl)return true; // A null DACL already grants access; no mutation is needed.
     if(!IsValidAcl(acl)||!IsValidSid(sid))return false;
     const DWORD required=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;
@@ -50,6 +51,7 @@ static bool worker_acl_grants_execute(PACL acl,PSID sid) {
         if(header->AceType==ACCESS_DENIED_ACE_TYPE&&(mask&required))return false;
         if(header->AceType==ACCESS_ALLOWED_ACE_TYPE)allowed|=mask;
     }
+    if(denied)*denied=false;
     return (allowed&required)==required;
 }
 
@@ -69,13 +71,13 @@ static HRESULT worker_executable_access(std::wstring& path,PSID sid,bool provisi
     DWORD rc=GetNamedSecurityInfoW(path.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&old_acl,nullptr,&descriptor);
     if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
     struct DescriptorGuard { PSECURITY_DESCRIPTOR value;~DescriptorGuard(){LocalFree(value);} } guard{descriptor};
-    if(worker_acl_grants_execute(old_acl,sid))return S_OK;
-    if(!provision)return E_ACCESSDENIED;
+    bool denied=false;if(worker_acl_grants_execute(old_acl,sid,&denied))return S_OK;
+    // GRANT_ACCESS would silently replace an explicit denial. Someone set it; keep it.
+    if(!provision||denied)return E_ACCESSDENIED;
     EXPLICIT_ACCESSW access{};access.grfAccessPermissions=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;
     access.grfAccessMode=GRANT_ACCESS;access.Trustee.TrusteeForm=TRUSTEE_IS_SID;access.Trustee.ptstrName=static_cast<LPWSTR>(sid);
     PACL updated=nullptr;rc=SetEntriesInAclW(1,&access,old_acl,&updated);
     if(rc==ERROR_SUCCESS){
-        // Retained deny ACEs must not be bypassed by adding another allow ACE.
         if(!worker_acl_grants_execute(updated,sid))rc=ERROR_ACCESS_DENIED;
         else rc=SetNamedSecurityInfoW(path.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,updated,nullptr);
     }
@@ -120,6 +122,8 @@ static HRESULT probe_platform_contracts() {
     if(!worker_acl_grants_execute(acl,sid)||std::memcmp(before.data(),acl,before.size()))return E_FAIL;
     grant.grfAccessPermissions=FILE_EXECUTE;grant.grfAccessMode=DENY_ACCESS;PACL denied=nullptr;
     rc=SetEntriesInAclW(1,&grant,acl,&denied);if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
-    AclGuard denied_guard{denied};if(worker_acl_grants_execute(denied,sid))return E_FAIL;
+    bool refused=false;AclGuard denied_guard{denied};if(worker_acl_grants_execute(denied,sid,&refused)||!refused)return E_FAIL;
+    ACL empty{};if(!InitializeAcl(&empty,sizeof(empty),ACL_REVISION))return E_FAIL;
+    if(worker_acl_grants_execute(&empty,sid,&refused)||refused)return E_FAIL;
     return S_OK;
 }

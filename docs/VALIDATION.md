@@ -18,8 +18,9 @@ and Python 3. FFmpeg's pinned tools and source are described in
 
 Default builds use FFmpeg AAC, legacy pairing and display updates. `-Profile Hap`
 is experimental; `-Profile FdkReference` is local-only and never release packaged.
-Use fresh package destinations to preserve fallback builds. The source-complete
-portable archive includes an offline REBUILD.txt recipe and dependency notices.
+`Package.ps1` needs a clean commit and writes new files under `dist/` only: the
+portable ZIP, the matching source ZIP with its offline REBUILD.txt, the installer
+(Inno Setup 6.7.3) and SHA256SUMS. It never overwrites, installs or uploads.
 
 ## Silent local checks
 
@@ -34,7 +35,7 @@ cargo clippy --all-targets --locked --offline -- -D warnings
 ./scripts/Test-Media.ps1 -Executable target/release/airmirror-lite.exe
 ./scripts/Test-Control.ps1 -Executable target/release/airmirror-lite.exe
 python -B scripts/Test-ControlLifecycle.py --exe target/release/airmirror-lite.exe
-python -B scripts/Test-VideoProfiles.py --exe target/release/airmirror-lite.exe --display-aspect 994 2160 --expect-rotation
+python -B scripts/Test-VideoProfiles.py --exe target/release/airmirror-lite.exe --expect-rotation
 ./scripts/Test-WorkerDeployment.ps1 -Executable target/release/airmirror-lite.exe
 ./scripts/Test-FFmpegBoundary.ps1
 python -B -m unittest discover -s tests/connection-metadata -p 'test_*.py'
@@ -42,8 +43,8 @@ python -B -m unittest discover -s tests/decoder-experiment -p 'test_*.py'
 python -B -m unittest discover -s tests/packaging -p 'test_*.py'
 ```
 
-Use the exact executable when testing another profile. Build/test wrappers
-explicitly provision its restricted-worker access. Tests use isolated data and
+These checks are independent and can run side by side. Use the exact executable
+when testing another profile. Tests use isolated data and
 hidden/synthetic windows, not Computer Use. No command above requests phone audio.
 
 For HAP: `./scripts/Build.ps1 -Profile Hap -Test`, then
@@ -72,8 +73,8 @@ are in DECODER_EXPERIMENT.md.
 
 `<exe> --ui-artwork <directory>` owns a fresh hidden App scene, invokes the same
 native control/geometry/UIA checks and idle renderer, and exits before receiver
-setup. Its explicit initializer omits endpoint setup; the normal am_open path
-still requires audio. The exporter asserts no audio client, endpoint enumerator,
+setup. Its explicit initializer omits endpoint setup; hidden validation launches
+still require audio. The exporter asserts no audio client, endpoint enumerator,
 playback or submitted samples exist. Sender pixels cannot enter this scene.
 It rejects extra receiver flags and remains disabled in decoder-lab builds.
 This verifies UI/control artwork only, not media decode, playback or phone use.
@@ -118,33 +119,28 @@ separate; these are not a total GPU/host-memory cap.
   local/connection-metadata/20261022T205333254404Z/.
 - C10FEA1... HAP: graphics-only first-frame attachment fix passes silent native
   tests; no new physical speedup/audio claim.
+- 2708C3D9... FFmpeg beta 0.1.0-beta.1, in use since October 2026: the user
+  is happy with it. Its current log shows no failure, late frame, skipped
+  audio or recovery; first picture about 200–220 ms after the phone claims the
+  receiver; over 15 million AAC-ELD samples (about 5 min 48 s) played in one session.
+  This is real picture and sound use, not a measured A/V-sync or 30-minute run.
 
 Exact fallback paths/hashes: STATE.md. Superseded detailed narratives: Git 5df8779.
 Private evidence stays under ignored local/; never package identity, media or logs.
 
-## Remaining release acceptance
-
-The beta installer is compiled with `scripts/Package-Installer.py` from a verified,
-clean, source-complete portable directory. It hashes every input and preserves
-the exact receiver EXE. It does not install anything while compiling. Example:
+## Installer check
 
 ```powershell
-python -B scripts/Package-Installer.py --portable dist/iPhoneAirMirror-0.1.0-beta.1 --output dist/iPhoneAirMirror-0.1.0-beta.1-windows-x64-setup.exe
-python -B tests/packaging/test_installer.py
+./scripts/Test-Installer.ps1 -Portable <packaged directory>
 ```
 
-An explicit `--test-install-root local/<fresh-name>` requires a separate output
-under `work/` whose name includes `test-only`. That build has a different AppId,
-fixed workspace app/data paths, no shortcuts and no uninstall registry entry.
-Its install/upgrade/uninstall and negative-path results are separate from
-production shortcut, Windows Apps registration and real per-user installation
-acceptance. Production setup and receiver binaries are unsigned. The API version
-floor is Windows 10 1703, not proof of testing across all admitted Windows/GPU
-combinations. No installer test launches the receiver or plays audio.
+It builds a test-only installer with its own AppId that stays below `local/`, then
+runs refusal, install, start, upgrade over a beta layout and uninstall silently.
+Shortcuts, Windows Apps registration and the launch checkbox exist only in the
+production installer and are not covered. Setup and app are unsigned.
 
-Physical FFmpeg AAC-ELD/LC sound quality and A/V sync, pause/seek/FLUSH compatibility,
-extended drift and adverse network/endpoint recovery remain open. HAP needs
-its own encrypted-audio/A/V checks. Numeric latency requires actual phone-to-PC
-display/speaker measurement. Screen-reader and other Windows/GPU/device coverage
-are limited. This cleanup requests no phone or sound tests; keep the fallback
-and release-candidate label until applicable physical evidence exists.
+## Not measured
+
+End-to-end latency, A/V sync over 30 minutes, AAC-LC sound, pause/seek on a phone,
+adverse Wi-Fi and most GPU/Windows/iPhone combinations. HAP has no physical audio
+check. New builds need their own phone check before claiming one.

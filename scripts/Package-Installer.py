@@ -1,4 +1,4 @@
-"""Wrap a verified, source-complete portable beta in a per-user Inno installer.
+"""Wrap a verified portable package in a per-user Inno installer.
 
 Compilation only: never installs, launches the receiver, changes Windows settings
 or signs/publishes anything. Existing outputs and portable packages are preserved.
@@ -19,6 +19,7 @@ import struct
 import subprocess
 import tomllib
 import uuid
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 ISCC = Path("C:/Program Files (x86)/Inno Setup 6/ISCC.exe")
@@ -86,45 +87,58 @@ def verify_package(directory):
     require(set(hashes) == set(actual) - {"SHA256SUMS.txt"}, "Portable checksum inventory is incomplete or contains extras")
     for name, digest in hashes.items():
         require(sha(actual[name]) == digest, f"Portable hash mismatch: {name}")
-    required = {EXECUTABLE, "BUILD.json", "LICENSE.md", "NOTICE.md", "README.txt",
-                "Start-iPhoneAirMirror.cmd", "local/display-aspect.txt", "source/Cargo.toml",
-                "source/Cargo.lock", "source/.cargo/config.toml", "source/assets/app-icon.ico",
-                "source/build.rs", "source/src/main.rs", "source/native/windows.cpp",
-                "source/native/codec_ffmpeg.cpp", "source/vendor/playfair/LICENSE.md",
-                "source/REBUILD.txt", "source/build-info/application-sources.json",
-                "source/build-info/native-build.json", "licenses/RUST-DEPENDENCIES.json"}
-    require(required <= hashes.keys(), "Portable package lacks required source/license/build material")
-    require(any(name.startswith("source/vendor/rust/") for name in hashes)
-            and any(name.startswith("source/vendor/ffmpeg/") and name.endswith(".tar.xz") for name in hashes),
-            "Complete locked Rust and FFmpeg sources are required")
+    required = {EXECUTABLE, "BUILD.json", "LICENSE.md", "NOTICE.md", "README.txt", "local/display-aspect.txt",
+                "licenses/RUST-DEPENDENCIES.json", "licenses/THIRD_PARTY.md", "licenses/PlayFair-GPLv3.md",
+                "licenses/FFmpeg/COPYING.LGPLv2.1"}
+    require(required <= hashes.keys(), "Portable package lacks required files or licenses")
     record = read_json(directory / "BUILD.json")
-    require(record.get("schemaVersion") == 2 and record.get("displayName") == DISPLAY_NAME
+    require(record.get("schemaVersion") == 3 and record.get("displayName") == DISPLAY_NAME
             and record.get("executable") == EXECUTABLE and record.get("target") == "x86_64-pc-windows-msvc",
             "Portable identity/target does not match this installer")
     require(record.get("profile") == "legacy" and set(record.get("features", [])) == portable.PROFILES["legacy"]["resolved"]
             and record.get("audioBackend") == "FFmpeg native AAC; no FDK", "Installer requires the legacy FFmpeg profile")
-    require(record.get("sourceDirty") is False and re.fullmatch(r"[0-9a-f]{40}", record.get("sourceBaseCommit", "")),
-            "Installer requires a clean committed portable source snapshot")
-    require(record.get("channel") == "beta" and record.get("releaseQualified") is False,
-            "This packaging path is for an explicitly unqualified beta")
-    version = record.get("version", "")
-    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})-beta\.[1-9][0-9]{0,3}", version),
-            "Expected a bounded x.y.z-beta.n version")
+    require(record.get("channel") == "stable" and re.fullmatch(
+        r"(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})", record.get("version", "")),
+        "Expected a stable x.y.z version")
     require(record.get("sha256", "").lower() == hashes[EXECUTABLE], "Executable differs from BUILD.json")
     portable.verify_pe(directory / EXECUTABLE)
-    source = read_json(directory / "source/build-info/application-sources.json")
-    require(type(record.get("sourceFiles")) is int and record["sourceFiles"] == len(source), "Source inventory count mismatch")
-    for name, digest in source.items():
-        relative_name(name)
-        require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-                and hashes.get("source/" + name) == digest, "Application source snapshot mismatch")
-    require(portable.snapshot_hash(source) == record.get("sourceTreeSha256"), "Source tree identity mismatch")
-    cargo = tomllib.loads((directory / "source/Cargo.toml").read_text(encoding="utf-8"))
-    require(cargo.get("package", {}).get("version") == version, "Cargo version differs from BUILD.json")
-    native = read_json(directory / "source/build-info/native-build.json")
+    verify_source(directory.parent, record)
+    return directory, record, hashes
+
+
+def verify_source(parent, record):
+    """Require the complete source archive that BUILD.json names, unchanged."""
+    source = record.get("source")
+    require(isinstance(source, dict) and re.fullmatch(r"[0-9a-f]{40}", source.get("commit", ""))
+            and type(source.get("files")) is int, "Missing source identity")
+    name = relative_name(source.get("archive"))
+    require(len(name.parts) == 1 and name.suffix == ".zip", "Invalid source archive name")
+    path = parent / name.name
+    reject_links(path)
+    require(path.is_file() and sha(path) == source.get("sha256"), "Source archive is missing or differs from BUILD.json")
+    with zipfile.ZipFile(path) as archive:
+        entries = set(archive.namelist())
+        root = name.stem + "/"
+        require(len(entries) <= MAX_FILES and all(entry.startswith(root) for entry in entries), "Unexpected source archive layout")
+        needed = {"REBUILD.txt", "Cargo.lock", "build.rs", "build-info/native-build.json", "vendor/playfair/LICENSE.md"}
+        require({root + item for item in needed} <= entries
+                and any(entry.startswith(root + "vendor/rust/") for entry in entries)
+                and any(entry.startswith(root + "vendor/ffmpeg/") and entry.endswith(".tar.xz") for entry in entries),
+                "Source archive is incomplete")
+        files = json.loads(archive.read(root + "build-info/application-sources.json"))
+        for item, digest in files.items():
+            relative_name(item)
+            content = archive.read(root + item)
+            if item == ".cargo/config.toml":
+                content = content.removesuffix(portable.VENDOR_REDIRECT)
+            require(hashlib.sha256(content).hexdigest() == digest, f"Application source mismatch: {item}")
+        cargo = tomllib.loads(archive.read(root + "Cargo.toml").decode("utf-8"))
+        native = json.loads(archive.read(root + "build-info/native-build.json"))
+    require(len(files) == source["files"] and portable.snapshot_hash(files) == source.get("treeSha256"),
+            "Source tree identity mismatch")
+    require(cargo["package"]["version"] == record["version"], "Cargo version differs from BUILD.json")
     require(native.get("target") == record["target"] and native.get("aac", {}).get("backend") == "ffmpeg-native-aac",
             "Native backend provenance mismatch")
-    return directory, record, hashes
 
 
 def fresh_output(value, test_only):
@@ -154,18 +168,12 @@ def write(path, content):
 
 def stage_payload(directory, hashes, scratch, app_id):
     payload = scratch / "payload"
-    relocated = {"README.txt", "SHA256SUMS.txt", "Start-iPhoneAirMirror.cmd", "local/display-aspect.txt"}
-    for name in [*hashes, "SHA256SUMS.txt"]:
-        destination = payload / ("source/build-info/portable-origin/" + name if name in relocated else name)
-        portable.copy(directory / name, destination)
-        require(sha(destination) == (hashes[name] if name in hashes else sha(directory / name)), "Input changed during installer staging")
-    for name in ("iPhoneAirMirror.iss", "README.txt"):
-        portable.copy(ROOT / "scripts/installer" / name, payload / "source/build-info/installer" / name)
-    portable.copy(ROOT / "scripts/Package-Installer.py", payload / "source/build-info/installer/Package-Installer.py")
-    portable.copy(ROOT / "scripts/installer/README.txt", payload / "README.txt")
+    for name, digest in hashes.items():
+        # An installed copy keeps its data in LOCALAPPDATA, so it has no local folder.
+        if not name.startswith("local/"):
+            portable.copy(directory / name, payload / name)
+            require(sha(payload / name) == digest, "Input changed during installer staging")
     write(payload / "installation-owner.txt", app_id + "\n")
-    installed = {path.relative_to(payload).as_posix(): sha(path) for path in portable.package_files(payload)}
-    write(payload / "installed-SHA256SUMS.txt", "".join(f"{digest}  {name}\n" for name, digest in sorted(installed.items())))
     return payload
 
 
@@ -173,11 +181,10 @@ def compiler_files(payload, scratch, record, isolated_root):
     require(not any(c in str(scratch) for c in '"{}\r\n'), "Unsupported compiler workspace path")
     app_id = TEST_APP_ID if isolated_root else APP_ID
     config = {"InstallerAppId": "{" + app_id, "AppVersion": record["version"],
-              "NumericVersion": record["version"].split("-", 1)[0] + ".0",
+              "NumericVersion": record["version"] + ".0", "IconFile": str(ROOT / "assets/app-icon.ico"),
               "PayloadDirectory": str(payload), "CompilerOutputDirectory": str(scratch / "output"),
               "CompilerOutputName": "installer-test-only" if isolated_root else "installer",
               "InstallDirectory": str(isolated_root / "app") if isolated_root else r"{localappdata}\Programs\iPhone Air Mirror",
-              "DataDirectory": str(isolated_root / "data") if isolated_root else r"{localappdata}\iPhone Air Mirror",
               "OwnerMarkerSha256": sha(payload / "installation-owner.txt")}
     if isolated_root:
         config["TestInstallDirectoryPascal"] = str(isolated_root / "app").replace("'", "''")
@@ -193,8 +200,6 @@ def compiler_files(payload, scratch, record, isolated_root):
         destination = "{app}" if parent == "." else "{app}\\" + parent
         callback = "; AfterInstall: ProvisionWorker" if relative.as_posix() == EXECUTABLE else ""
         entries.append(f'Source: "{path}"; DestDir: "{destination}"; Flags: ignoreversion; Hash: "{sha(path)}"{callback}')
-    preset = payload / "source/build-info/portable-origin/local/display-aspect.txt"
-    entries.append(f'Source: "{preset}"; DestDir: "{{#DataDirectory}}"; Flags: onlyifdoesntexist uninsneveruninstall; Hash: "{sha(preset)}"')
     write(scratch / "package-files.iss", "\n".join(entries) + "\n")
     portable.copy(ROOT / "scripts/installer/iPhoneAirMirror.iss", scratch / "installer.iss")
     return scratch / "installer.iss", scratch / "output" / (config["CompilerOutputName"] + ".exe")
@@ -218,8 +223,9 @@ def main():
     isolated = test_root(args.test_install_root)
     output = fresh_output(args.output, isolated is not None)
     directory, record, hashes = verify_package(args.portable)
+    require(isolated is not None or record["source"]["dirty"] is False, "Installers for release require a clean commit")
     reject_links(args.iscc)
-    require(args.iscc.is_file(), "Install the reviewed Inno Setup 6.7.1 compiler before compiling")
+    require(args.iscc.is_file(), "Install the reviewed Inno Setup 6.7.3 compiler before compiling")
     setup_engine = args.iscc.parent / "Setup.e32"
     reject_links(setup_engine)
     verify_setup_machine(setup_engine)
@@ -241,18 +247,16 @@ def main():
     require(signature["status"] == "NotSigned" and not signature["signed"], "Unexpected signing state; this pipeline must not sign installers")
     digest = sha(compiled)
     receipt = {"schemaVersion": 1, "displayName": DISPLAY_NAME, "version": record["version"],
-               "channel": "beta", "testOnly": isolated is not None, "appId": app_id,
+               "channel": record["channel"], "testOnly": isolated is not None, "appId": app_id,
                "createdUtc": datetime.now(timezone.utc).isoformat(), "sha256": digest,
                "bytes": compiled.stat().st_size, "signature": signature,
                "portableExecutableSha256": hashes[EXECUTABLE], "portableManifestSha256": hashes["BUILD.json"],
-               "portableSourceCommit": record["sourceBaseCommit"], "portableSourceTreeSha256": record["sourceTreeSha256"],
-               "compilerSha256": sha(args.iscc), "installedFilesManifestSha256": sha(payload / "installed-SHA256SUMS.txt"),
+               "source": record["source"], "compilerSha256": sha(args.iscc),
                "setupEngineSha256": sha(setup_engine), "setupPeMachine": "i386; installs AMD64 application on x64 OS only",
                "installerScriptSha256": sha(ROOT / "scripts/installer/iPhoneAirMirror.iss"),
-               "checks": ["exhaustive portable checksums", "clean committed source snapshot", "x64 FFmpeg legacy beta identity",
+               "checks": ["exhaustive portable checksums", "complete matching source archive", "x64 FFmpeg legacy identity",
                           "same executable bytes", "Inno per-file compile hashes", "unchanged portable input", "actual Authenticode status"],
-               "installationTested": False, "releaseQualified": False,
-               "installationPolicy": "Per-user; no auto-launch, app auto-close, network/security changes or recursive data deletion; user preset retained",
+               "installationPolicy": "Per-user; optional launch; no network/security changes; user data is never removed",
                "workspaceEvidence": scratch.relative_to(ROOT).as_posix()}
     if isolated:
         receipt["testInstallRoot"] = str(isolated)

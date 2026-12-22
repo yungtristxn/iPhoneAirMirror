@@ -389,7 +389,8 @@ fn respond(
     stream.flush()?;
     Ok(())
 }
-pub fn serve(socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
+/// `generation` is the disconnect count when the connection was accepted.
+pub fn serve(socket: TcpStream, shared: Arc<Shared>, generation: u64) -> Result<()> {
     framing::configure_accepted_stream(&socket)?;
     let peer = socket.peer_addr()?.ip();
     let local = socket.local_addr()?.ip();
@@ -404,7 +405,6 @@ pub fn serve(socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
         fp: Default::default(),
         claimed: false,
     };
-    let generation = shared.disconnect.load(Ordering::Acquire);
     let start = Instant::now();
     let mut pending = Zeroizing::new(Vec::new());
     let mut request_count = 0;
@@ -463,7 +463,13 @@ pub fn serve(socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
             ("TEARDOWN", _) => "teardown",
             _ => "unsupported",
         };
-        shared.log(&format!("request {label} body_bytes={}", req.body.len()));
+        // The phone repeats these for as long as it mirrors; they say nothing new.
+        if !matches!(
+            label,
+            "feedback" | "audio-mode" | "set-parameter" | "get-parameter"
+        ) {
+            shared.log(&format!("request {label} body_bytes={}", req.body.len()));
+        }
         if label == "unsupported" {
             respond(
                 &mut socket,

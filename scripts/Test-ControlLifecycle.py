@@ -227,7 +227,7 @@ def main():
                        stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=flags)
         process = subprocess.Popen([str(executable), "--hidden", "--no-discovery", "--bind", "127.0.0.1",
                                     "--port", "0", "--seconds", str(RUN_SECONDS), "--resolution", "1080",
-                                    "--fps", "60", "--latency-ms", "80", "--data-dir", str(data)],
+                                    "--fps", "60", "--latency-ms", "80", "--display-width", "1920", "--data-dir", str(data)],
                                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=flags)
         try:
             deadline = time.monotonic() + 10

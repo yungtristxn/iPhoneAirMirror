@@ -50,8 +50,9 @@ for height, width, high in [(1080, 1920, False), (1440, 2560, True), (2160, 3840
     if args.display_width is not None:
         width = args.display_width
         extra = ["--display-width", str(width)]
-    elif args.display_aspect:
-        reference_w, reference_h = args.display_aspect
+    else:
+        # Without a preset the receiver asks for the built-in iPhone shape.
+        reference_w, reference_h = args.display_aspect or (994, 2160)
         width = ((reference_w * height + reference_h) // (2 * reference_h)) * 2
     with (data / f"{height}-out.txt").open("w") as out, (data / f"{height}-err.txt").open("w") as err:
         process = subprocess.Popen([str(exe), "--hidden", "--no-discovery", "--bind", "127.0.0.1",

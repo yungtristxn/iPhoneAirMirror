@@ -161,11 +161,9 @@ fn send_bounded_media(
         }
     }
 }
-fn pump_wait_ms(discovery_ready: bool, backlog_possible: bool) -> u32 {
+fn pump_wait_ms(backlog_possible: bool) -> u32 {
     if backlog_possible {
         0
-    } else if !discovery_ready {
-        25
     } else {
         // Native presentation uses a deadline timer; queues and UI/audio wake it.
         1000
@@ -280,6 +278,9 @@ impl MediaTransitions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiverStatus {
     Ready,
+    NoNetwork,
+    PortInUse,
+    NotVisible,
     Connecting(&'static str),
     Streaming,
     Error(String),
@@ -300,6 +301,13 @@ impl ReceiverStatus {
         *self = next;
         changed
     }
+    fn discoverable(&self, found: bool) -> Option<Self> {
+        match (self, found) {
+            (Self::Ready, false) => Some(Self::NotVisible),
+            (Self::NotVisible, true) => Some(Self::Ready),
+            _ => None,
+        }
+    }
     fn dismiss(&mut self) {
         if matches!(self, Self::Error(_)) {
             *self = Self::Ready;
@@ -310,6 +318,9 @@ impl ReceiverStatus {
             Self::Ready => (0, "Ready — select iPhone Air Mirror on iPhone"),
             Self::Connecting(text) => (1, text),
             Self::Streaming => (2, "Mirroring"),
+            Self::NoNetwork => (7, "Waiting for a local network"),
+            Self::PortInUse => (8, "Another AirPlay receiver is using the port"),
+            Self::NotVisible => (9, "Network discovery failed; retrying"),
             Self::Error(text) => (4, text),
             Self::Unavailable(text) => (5, text),
         }
@@ -592,6 +603,15 @@ impl Shared {
             self.wake.signal();
         }
     }
+    /// Ready is only true while an iPhone can find this PC.
+    fn discoverable(&self, found: bool) {
+        let mut current = self.status.lock().unwrap();
+        if let Some(next) = current.discoverable(found) {
+            *current = next;
+            self.log(current.native().1);
+            self.wake.signal();
+        }
+    }
     pub fn failure(&self, reason: &str) {
         self.status_error_owner
             .store(self.owner.load(Ordering::Acquire), Ordering::Release);
@@ -714,7 +734,6 @@ pub struct ReceiverApp {
     video: Receiver<Media>,
     audio: Receiver<Media>,
     server: Option<std::thread::JoinHandle<()>>,
-    discovery: Vec<native::Discovery>,
 }
 impl ReceiverApp {
     pub fn new(
@@ -727,19 +746,10 @@ impl ReceiverApp {
         playout_ms: u32,
     ) -> Result<Self> {
         protocol::clock::Clock::new(playout_ms)?;
-        let lan = if advertise {
-            Some(native::lan_ipv4(discovery_bind_request(bind)?)?)
+        let requested = if advertise {
+            discovery_bind_request(bind)?
         } else {
             None
-        };
-        let bind = if let Some((address, _, _)) = lan {
-            ensure!(
-                bind.is_unspecified() || bind == IpAddr::V4(address),
-                "advertised bind must be the selected LAN address"
-            );
-            IpAddr::V4(address)
-        } else {
-            bind
         };
         fs::create_dir_all(data)?;
         let key = identity(&data.join("identity.dpapi"))?;
@@ -774,7 +784,9 @@ impl ReceiverApp {
             .open(data.join("receiver.log"))?;
         let size = log.seek(SeekFrom::End(0))?;
         let worker_started = Instant::now();
-        let mut key_worker = native::Worker::start()?;
+        let mut key_worker = native::Worker::start().context(
+            "The audio decoder couldn't start. Move the app to a folder you own, or reinstall it.",
+        )?;
         ensure!(key_worker.call(4, &[])? == [1], "worker probe");
         key_worker.configure(8)?;
         key_worker.configure(4)?;
@@ -818,87 +830,19 @@ impl ReceiverApp {
         shared.log(&format!(
             "key worker preflight ready elapsed_ms={worker_preflight_ms:.1}"
         ));
-        let listener = TcpListener::bind((bind, port))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
-        let mut discovery = Vec::new();
-        if advertise {
-            let (address, interface_index, _) = lan.unwrap();
-            // DnsServiceRegister publishes the service but does not create an A/AAAA
-            // record for an arbitrary synthetic hostname, even with pIp4 supplied.
-            let computer = std::env::var("COMPUTERNAME")?;
-            ensure!(
-                !computer.is_empty()
-                    && computer.len() <= 63
-                    && computer
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "invalid computer DNS hostname"
-            );
-            let host = format!("{computer}.local");
-            let features = video_profile.features_text();
-            discovery.push(native::Discovery::register(
-                &format!("{}._airplay._tcp.local", protocol::RECEIVER_NAME),
-                &host,
-                port,
-                address,
-                interface_index,
-                &[
-                    ("deviceid", device.clone()),
-                    ("features", features.clone()),
-                    (
-                        "flags",
-                        if protocol::HAP_ENABLED { "0x4" } else { "0x84" }.into(),
-                    ),
-                    ("model", "AppleTV3,2".into()),
-                    ("srcvers", "220.68".into()),
-                    ("vv", "2".into()),
-                    ("pi", pi),
-                    ("pk", hex.clone()),
-                    ("pw", "false".into()),
-                ],
-            )?);
-            discovery.push(native::Discovery::register(
-                &format!(
-                    "{}@{}._raop._tcp.local",
-                    device.replace(':', ""),
-                    protocol::RECEIVER_NAME
-                ),
-                &host,
-                port,
-                address,
-                interface_index,
-                &[
-                    ("txtvers", "1".into()),
-                    ("ch", "2".into()),
-                    ("cn", "2,3".into()),
-                    ("et", "3,5".into()),
-                    ("sv", "false".into()),
-                    ("da", "true".into()),
-                    ("sr", "44100".into()),
-                    ("ss", "16".into()),
-                    ("tp", "UDP".into()),
-                    ("vn", "65537".into()),
-                    ("vs", "220.68".into()),
-                    ("am", "AppleTV3,2".into()),
-                    ("sf", "0x4".into()),
-                    ("ft", features),
-                    ("pk", hex),
-                    ("pw", "false".into()),
-                ],
-            )?);
-        }
-        shared.log(&format!(
-            "listening address={bind} port={port} discovery={advertise}; no PIN; one LAN peer"
-        ));
+        // Local validation binds once. A normal receiver follows the network.
+        let (listener, lan) = if advertise {
+            (None, Some(LanService::new(requested, port, pi, hex)?))
+        } else {
+            (Some(listen(&shared, bind, port, false)?), None)
+        };
         let server_shared = shared.clone();
-        let server = std::thread::spawn(move || server_loop(listener, server_shared));
+        let server = std::thread::spawn(move || server_loop(listener, lan, server_shared));
         Ok(Self {
             shared,
             video,
             audio,
             server: Some(server),
-            discovery,
         })
     }
     pub fn run(&mut self, app: &native::App, seconds: Option<u64>) -> Result<()> {
@@ -908,7 +852,6 @@ impl ReceiverApp {
         let mut flush = self.shared.flush.load(Ordering::Acquire);
         let mut last_stats = Instant::now();
         let mut last_status = None;
-        let mut discovery_ready = self.discovery.is_empty();
         let (mut pending_audio, mut pending_video) = (None, None);
         let mut presented_base = app.presented();
         let mut first_picture = false;
@@ -916,19 +859,6 @@ impl ReceiverApp {
         loop {
             if seconds.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
                 break;
-            }
-            if !discovery_ready {
-                let mut ready = true;
-                for service in &self.discovery {
-                    ready &= service.ready()?;
-                }
-                if ready {
-                    discovery_ready = true;
-                    self.shared.log(&format!(
-                        "discovery ready elapsed_ms={:.1}",
-                        start.elapsed().as_secs_f64() * 1000.0
-                    ));
-                }
             }
             let owner = self.shared.owner.load(Ordering::Acquire);
             // A teardown publishes its flush before clearing audio ownership.
@@ -941,6 +871,7 @@ impl ReceiverApp {
                 flush = next_flush;
             }
             if owner != active {
+                log_session(&self.shared, app, &video_timing, active);
                 video_timing = VideoTiming::default();
                 app.reset()?;
                 active = owner;
@@ -954,7 +885,9 @@ impl ReceiverApp {
             let changed_status = {
                 let mut status = self.shared.status.lock().unwrap();
                 if app.take_status_dismissed() {
+                    // The window cleared its card; show whatever is true now.
                     status.dismiss();
+                    last_status = None;
                 }
                 (Some(&*status) != last_status.as_ref()).then(|| status.clone())
             };
@@ -1013,12 +946,9 @@ impl ReceiverApp {
                                 .store(epoch, Ordering::Release);
                             // Preserve the original submission error before any
                             // cleanup call, and stop queued playback immediately.
-                            let reason = format!("Audio playback failed. Reconnect mirroring. {e}");
                             app.flush_audio();
-                            self.shared.log(&reason);
-                            self.shared.failure(
-                                "Audio playback stopped. Reconnect mirroring to resume sound.",
-                            );
+                            self.shared.log(&format!("audio playback failed: {e}"));
+                            self.shared.failure("Sound stopped. Reconnect your iPhone.");
                             self.shared.disconnect.fetch_add(1, Ordering::AcqRel);
                             audio_drain.block();
                             break;
@@ -1074,9 +1004,9 @@ impl ReceiverApp {
                                 })
                         };
                         if let Err(e) = prepared {
-                            self.shared.failure(&format!(
-                                "Video preparation failed. Reconnect mirroring. {e}"
-                            ));
+                            self.shared.log(&format!("video preparation failed: {e}"));
+                            self.shared
+                                .failure("Video couldn't start. Reconnect your iPhone.");
                             self.shared.disconnect.fetch_add(1, Ordering::AcqRel);
                             break;
                         }
@@ -1124,9 +1054,8 @@ impl ReceiverApp {
                                 })
                         };
                         if let Err(e) = submitted {
-                            self.shared.failure(&format!(
-                                "Video playback failed. Reconnect mirroring. {e}"
-                            ));
+                            self.shared.log(&format!("video playback failed: {e}"));
+                            self.shared.failure("Video stopped. Reconnect your iPhone.");
                             self.shared.disconnect.fetch_add(1, Ordering::AcqRel);
                         } else {
                             got_video = true;
@@ -1162,7 +1091,7 @@ impl ReceiverApp {
                 || video_drain.exhausted()
                 || pending_video.is_some()
                 || self.shared.owner.load(Ordering::Acquire) != owner;
-            if app.wait(pump_wait_ms(discovery_ready, backlog_possible))? == 0 {
+            if app.wait(pump_wait_ms(backlog_possible))? == 0 {
                 break;
             }
             // Wait never dispatches. Serialize this complete applied boundary
@@ -1171,6 +1100,7 @@ impl ReceiverApp {
             let dispatched = transition.apply(|boundary, screen| {
                 let dispatch_owner = self.shared.owner.load(Ordering::Acquire);
                 if dispatch_owner != active {
+                    log_session(&self.shared, app, &video_timing, active);
                     video_timing = VideoTiming::default();
                     app.reset()?;
                     active = dispatch_owner;
@@ -1214,14 +1144,19 @@ impl ReceiverApp {
                 ));
                 first_picture = true;
             }
-            if last_stats.elapsed() >= Duration::from_secs(5) {
-                video_timing.log(&self.shared, active);
-                self.shared.log(&app.stats());
+            if active != 0 && last_stats.elapsed() >= Duration::from_secs(60) {
+                log_session(&self.shared, app, &video_timing, active);
                 last_stats = Instant::now();
             }
         }
-        self.shared.log(&app.stats());
+        log_session(&self.shared, app, &video_timing, active);
         Ok(())
+    }
+}
+fn log_session(shared: &Shared, app: &native::App, timing: &VideoTiming, active: u64) {
+    if active != 0 {
+        timing.log(shared, active);
+        shared.log(&app.stats());
     }
 }
 fn display_target(profile: protocol::VideoProfile, size: (u32, u32)) -> Option<(u32, u32)> {
@@ -1256,7 +1191,6 @@ impl Drop for ReceiverApp {
             let _transition = self.shared.transitions.lock().unwrap();
             self.shared.shutdown.store(true, Ordering::Release);
         }
-        self.discovery.clear();
         if let Some(t) = self.server.take() {
             let _ = t.join();
         }
@@ -1270,8 +1204,302 @@ fn permitted(peer: IpAddr) -> bool {
         IpAddr::V6(p) => p.is_unique_local() || p.is_unicast_link_local() || p.is_loopback(),
     }
 }
-fn server_loop(listener: TcpListener, shared: Arc<Shared>) {
-    let mut threads = Vec::<std::thread::JoinHandle<()>>::new();
+const LAN_CHECK: Duration = Duration::from_secs(2);
+// A check this late means the PC slept; Windows may have dropped the sockets.
+const LAN_RESUME: Duration = Duration::from_secs(20);
+const DISCOVERY_RETRY: Duration = Duration::from_secs(10);
+type LanAddress = (std::net::Ipv4Addr, u32);
+#[derive(Debug, PartialEq, Eq)]
+enum LanChange {
+    Keep,
+    Rebind(LanAddress),
+    Lost,
+}
+/// Prefer the address already in use. One missed lookup is tolerated because
+/// Wi-Fi roaming can briefly remove an address that returns unchanged.
+fn lan_change(
+    bound: Option<LanAddress>,
+    current: Option<LanAddress>,
+    any: impl FnOnce() -> Option<LanAddress>,
+    resumed: bool,
+    missed: u32,
+) -> LanChange {
+    match (bound, current) {
+        (Some(old), Some(now)) if old == now && !resumed => LanChange::Keep,
+        (_, Some(now)) => LanChange::Rebind(now),
+        (Some(_), None) if missed == 0 && !resumed => LanChange::Keep,
+        _ => any().map_or(LanChange::Lost, LanChange::Rebind),
+    }
+}
+/// After a fallback to another adapter, return to the one a fresh start would
+/// choose once it has been that choice for two checks in a row.
+fn settled_choice(
+    bound: LanAddress,
+    choice: Option<LanAddress>,
+    previous: &mut Option<LanAddress>,
+) -> Option<LanAddress> {
+    let other = choice.filter(|choice| *choice != bound);
+    let settled = other.filter(|_| other == *previous);
+    *previous = other;
+    settled
+}
+struct Announcement {
+    services: Vec<native::Discovery>,
+    started: Instant,
+    ready: bool,
+}
+/// Owned by the server thread: one bound address and its discovery records.
+struct LanService {
+    requested: Option<std::net::Ipv4Addr>,
+    port: u16,
+    pi: String,
+    key: String,
+    host: String,
+    bound: Option<LanAddress>,
+    announcement: Option<Announcement>,
+    checked: Option<Instant>,
+    missed: u32,
+    other: Option<LanAddress>,
+    retry_at: Option<Instant>,
+    failures: u32,
+}
+impl LanService {
+    fn new(
+        requested: Option<std::net::Ipv4Addr>,
+        port: u16,
+        pi: String,
+        key: String,
+    ) -> Result<Self> {
+        // DnsServiceRegister publishes the service but does not create an A/AAAA
+        // record for an arbitrary synthetic hostname, even with pIp4 supplied.
+        // COMPUTERNAME would be wrong here: it is cut to 15 characters.
+        let computer = native::hostname()?;
+        ensure!(
+            !computer.is_empty()
+                && computer.len() <= 63
+                && computer
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
+            "This PC's name can't be used on the network. Rename it in Windows Settings."
+        );
+        Ok(Self {
+            requested,
+            port,
+            pi,
+            key,
+            host: format!("{computer}.local"),
+            bound: None,
+            announcement: None,
+            checked: None,
+            missed: 0,
+            other: None,
+            retry_at: None,
+            failures: 0,
+        })
+    }
+    fn check(&mut self, idle: bool) -> LanChange {
+        let now = Instant::now();
+        let elapsed = self.checked.map(|last| now - last);
+        if elapsed.is_some_and(|gap| gap < LAN_CHECK) {
+            return LanChange::Keep;
+        }
+        self.checked = Some(now);
+        let find = |request| {
+            native::lan_ipv4(request)
+                .ok()
+                .map(|(address, index, _)| (address, index))
+        };
+        let current = self.bound.and_then(|(address, _)| find(Some(address)));
+        let change = lan_change(
+            self.bound,
+            current,
+            || find(self.requested),
+            elapsed.is_some_and(|gap| gap > LAN_RESUME),
+            self.missed,
+        );
+        self.missed = u32::from(self.bound.is_some() && current.is_none());
+        if let (true, LanChange::Keep, Some(bound), Some(_)) = (idle, &change, self.bound, current)
+            && let Some(choice) = settled_choice(bound, find(self.requested), &mut self.other)
+        {
+            return LanChange::Rebind(choice);
+        }
+        change
+    }
+    fn announce(&mut self, shared: &Shared, (address, index): LanAddress) -> Result<()> {
+        let features = shared.video_profile.features_text();
+        let register = |name: String, records: &[(&str, String)]| {
+            native::Discovery::register(&name, &self.host, self.port, address, index, records)
+        };
+        let airplay = register(
+            format!("{}._airplay._tcp.local", protocol::RECEIVER_NAME),
+            &[
+                ("deviceid", shared.device.clone()),
+                ("features", features.clone()),
+                (
+                    "flags",
+                    if protocol::HAP_ENABLED { "0x4" } else { "0x84" }.into(),
+                ),
+                ("model", "AppleTV3,2".into()),
+                ("srcvers", "220.68".into()),
+                ("vv", "2".into()),
+                ("pi", self.pi.clone()),
+                ("pk", self.key.clone()),
+                ("pw", "false".into()),
+            ],
+        )?;
+        let raop = register(
+            format!(
+                "{}@{}._raop._tcp.local",
+                shared.device.replace(':', ""),
+                protocol::RECEIVER_NAME
+            ),
+            &[
+                ("txtvers", "1".into()),
+                ("ch", "2".into()),
+                ("cn", "2,3".into()),
+                ("et", "3,5".into()),
+                ("sv", "false".into()),
+                ("da", "true".into()),
+                ("sr", "44100".into()),
+                ("ss", "16".into()),
+                ("tp", "UDP".into()),
+                ("vn", "65537".into()),
+                ("vs", "220.68".into()),
+                ("am", "AppleTV3,2".into()),
+                ("sf", "0x4".into()),
+                ("ft", features),
+                ("pk", self.key.clone()),
+                ("pw", "false".into()),
+            ],
+        )?;
+        self.announcement = Some(Announcement {
+            services: vec![airplay, raop],
+            started: Instant::now(),
+            ready: false,
+        });
+        Ok(())
+    }
+    /// Report completion once. A failed registration is retried, never fatal.
+    fn poll_announcement(&mut self, shared: &Shared) {
+        let result = match (&mut self.announcement, self.bound) {
+            (Some(current), _) if !current.ready => {
+                let mut ready = true;
+                let mut failure = None;
+                for service in &current.services {
+                    match service.ready() {
+                        Ok(done) => ready &= done,
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                match failure {
+                    Some(error) => Err(error),
+                    None => {
+                        if ready {
+                            current.ready = true;
+                            self.failures = 0;
+                            shared.discoverable(true);
+                            shared.log(&format!(
+                                "discovery ready elapsed_ms={:.1}",
+                                current.started.elapsed().as_secs_f64() * 1000.0
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            (None, Some(bound)) if self.retry_at.is_none_or(|at| Instant::now() >= at) => {
+                self.announce(shared, bound)
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            shared.log(&format!("discovery failed, retrying: {error}"));
+            self.announcement = None;
+            self.retry_at = Some(Instant::now() + DISCOVERY_RETRY);
+            self.failures = self.failures.saturating_add(1);
+            if self.failures > 1 {
+                shared.discoverable(false);
+            }
+        }
+    }
+    fn withdraw(&mut self) {
+        self.announcement = None;
+        self.bound = None;
+        self.other = None;
+        self.retry_at = None;
+        self.failures = 0;
+    }
+}
+fn listen(shared: &Shared, bind: IpAddr, port: u16, advertise: bool) -> Result<TcpListener> {
+    let listener = TcpListener::bind((bind, port))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    shared.log(&format!(
+        "listening address={bind} port={port} discovery={advertise}; no PIN; one LAN peer"
+    ));
+    Ok(listener)
+}
+type Sessions = Vec<std::thread::JoinHandle<()>>;
+fn follow_network(
+    lan: &mut LanService,
+    listener: &mut Option<TcpListener>,
+    sessions: &mut Sessions,
+    shared: &Shared,
+) {
+    let change = lan.check(sessions.is_empty());
+    if change == LanChange::Keep {
+        return;
+    }
+    if listener.take().is_some() {
+        shared.log("network changed; restarting listener");
+        // Sessions on the old address end before a new one is offered.
+        shared.disconnect.fetch_add(1, Ordering::AcqRel);
+        shared.wake.signal();
+        for session in sessions.drain(..) {
+            let _ = session.join();
+        }
+    }
+    if change == LanChange::Lost {
+        // Withdrawing records from a dead network can take seconds; say so first.
+        shared.status(ReceiverStatus::NoNetwork);
+    }
+    lan.withdraw();
+    let LanChange::Rebind(address) = change else {
+        return;
+    };
+    let next = listen(shared, IpAddr::V4(address.0), lan.port, true);
+    // Ending sessions and records takes time; it must not look like a resume.
+    lan.checked = Some(Instant::now());
+    match next {
+        Ok(next) => {
+            if let Ok(actual) = next.local_addr() {
+                lan.port = actual.port();
+            }
+            *listener = Some(next);
+            lan.bound = Some(address);
+            shared.status(ReceiverStatus::Ready);
+        }
+        Err(error) => {
+            let busy = error.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                )
+            });
+            shared.status(if busy {
+                ReceiverStatus::PortInUse
+            } else {
+                ReceiverStatus::NoNetwork
+            });
+        }
+    }
+}
+fn server_loop(
+    mut listener: Option<TcpListener>,
+    mut lan: Option<LanService>,
+    shared: Arc<Shared>,
+) {
+    let mut threads = Sessions::new();
     let mut rate_start = Instant::now();
     let mut rate = 0;
     while !shared.shutdown.load(Ordering::Acquire) {
@@ -1283,7 +1511,15 @@ fn server_loop(listener: TcpListener, shared: Arc<Shared>) {
                 i += 1;
             }
         }
-        match listener.accept() {
+        if let Some(lan) = &mut lan {
+            follow_network(lan, &mut listener, &mut threads, &shared);
+            lan.poll_announcement(&shared);
+        }
+        let Some(active) = &listener else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        match active.accept() {
             Ok((stream, addr)) => {
                 if rate_start.elapsed() >= Duration::from_secs(1) {
                     rate_start = Instant::now();
@@ -1294,33 +1530,54 @@ fn server_loop(listener: TcpListener, shared: Arc<Shared>) {
                     continue;
                 }
                 let shared = shared.clone();
-                threads.push(std::thread::spawn(move || connection(stream, shared)));
+                // Read here, so a disconnect cannot slip in before the thread runs.
+                let generation = shared.disconnect.load(Ordering::Acquire);
+                threads.push(std::thread::spawn(move || {
+                    connection(stream, shared, generation)
+                }));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Err(error) =
-                    native::wait_socket_readable(listener.as_raw_socket() as usize, 100)
+                    native::wait_socket_readable(active.as_raw_socket() as usize, 100)
                 {
-                    shared.unavailable(&format!(
-                        "Receiver listener stopped. Restart iPhone Air Mirror. {error}"
-                    ));
-                    break;
+                    listener_failed(&shared, &mut listener, &mut lan, &error);
                 }
             }
-            Err(e) => {
-                shared.unavailable(&format!(
-                    "Receiver listener stopped. Restart iPhone Air Mirror. {e}"
-                ));
-                break;
-            }
+            // One caller hanging up before accept says nothing about the listener.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => listener_failed(&shared, &mut listener, &mut lan, &e.into()),
         }
     }
     for thread in threads {
         let _ = thread.join();
     }
 }
-fn connection(stream: TcpStream, shared: Arc<Shared>) {
+/// A LAN listener is rebuilt on the next check. A fixed one cannot recover.
+fn listener_failed(
+    shared: &Shared,
+    listener: &mut Option<TcpListener>,
+    lan: &mut Option<LanService>,
+    error: &anyhow::Error,
+) {
+    shared.log(&format!("listener failed: {error}"));
+    if let Some(lan) = lan {
+        shared.disconnect.fetch_add(1, Ordering::AcqRel);
+        lan.withdraw();
+        shared.status(ReceiverStatus::NoNetwork);
+    } else {
+        shared.unavailable("The network listener stopped.");
+    }
+    *listener = None;
+}
+fn connection(stream: TcpStream, shared: Arc<Shared>, generation: u64) {
     shared.log("control connection accepted");
-    if let Err(e) = protocol::serve(stream, shared.clone()) {
+    if let Err(e) = protocol::serve(stream, shared.clone(), generation) {
         shared.log(&format!("control closed: {e}"));
     }
 }
@@ -1601,6 +1858,99 @@ mod tests {
         assert_eq!(transition.revision, revision + 2); // Paused pictures stay visible.
     }
     #[test]
+    fn network_changes_keep_replace_or_drop_the_bound_address() {
+        let wifi = ([192, 168, 1, 20].into(), 7);
+        let ethernet = ([10, 0, 0, 5].into(), 9);
+        let none = || None;
+        assert_eq!(
+            lan_change(None, None, || Some(wifi), false, 0),
+            LanChange::Rebind(wifi)
+        );
+        assert_eq!(lan_change(None, None, none, false, 0), LanChange::Lost);
+        // A second adapter never displaces a working one.
+        assert_eq!(
+            lan_change(Some(wifi), Some(wifi), || Some(ethernet), false, 0),
+            LanChange::Keep
+        );
+        // One missed check is roaming, with or without another adapter.
+        assert_eq!(
+            lan_change(Some(wifi), None, || Some(ethernet), false, 0),
+            LanChange::Keep
+        );
+        assert_eq!(
+            lan_change(Some(wifi), None, || Some(ethernet), false, 1),
+            LanChange::Rebind(ethernet)
+        );
+        assert_eq!(
+            lan_change(Some(wifi), None, none, false, 0),
+            LanChange::Keep
+        );
+        assert_eq!(
+            lan_change(Some(wifi), None, none, false, 1),
+            LanChange::Lost
+        );
+        // Resume and a recreated adapter both rebuild the sockets.
+        assert_eq!(
+            lan_change(Some(wifi), Some(wifi), none, true, 0),
+            LanChange::Rebind(wifi)
+        );
+        assert_eq!(
+            lan_change(Some(wifi), Some((wifi.0, 8)), none, false, 0),
+            LanChange::Rebind((wifi.0, 8))
+        );
+    }
+    #[test]
+    fn a_fallback_adapter_is_left_only_for_a_settled_choice() {
+        let wifi = ([192, 168, 1, 20].into(), 7);
+        let ethernet = ([10, 0, 0, 5].into(), 9);
+        let mut previous = None;
+        assert_eq!(
+            settled_choice(ethernet, Some(ethernet), &mut previous),
+            None
+        );
+        assert_eq!(settled_choice(ethernet, Some(wifi), &mut previous), None);
+        assert_eq!(settled_choice(ethernet, None, &mut previous), None);
+        assert_eq!(settled_choice(ethernet, Some(wifi), &mut previous), None);
+        assert_eq!(
+            settled_choice(ethernet, Some(wifi), &mut previous),
+            Some(wifi)
+        );
+        assert_eq!(settled_choice(wifi, Some(wifi), &mut previous), None);
+    }
+    #[test]
+    fn failed_discovery_replaces_only_ready_and_clears_only_itself() {
+        assert_eq!(
+            ReceiverStatus::Ready.discoverable(false),
+            Some(ReceiverStatus::NotVisible)
+        );
+        assert_eq!(
+            ReceiverStatus::NotVisible.discoverable(true),
+            Some(ReceiverStatus::Ready)
+        );
+        for status in [
+            ReceiverStatus::Streaming,
+            ReceiverStatus::Connecting("x"),
+            ReceiverStatus::NoNetwork,
+            ReceiverStatus::Error("x".into()),
+        ] {
+            assert_eq!(status.discoverable(false), None);
+            assert_eq!(status.discoverable(true), None);
+        }
+        let mut status = ReceiverStatus::NotVisible;
+        assert!(status.replace(ReceiverStatus::Connecting("x"), false));
+    }
+    #[test]
+    fn network_status_yields_to_sessions_and_replaces_old_errors() {
+        let mut status = ReceiverStatus::NoNetwork;
+        assert!(status.replace(ReceiverStatus::Ready, false));
+        let mut status = ReceiverStatus::Error("old".into());
+        assert!(!status.replace(ReceiverStatus::Ready, false));
+        assert!(status.replace(ReceiverStatus::PortInUse, false));
+        assert!(status.replace(ReceiverStatus::Connecting("x"), false));
+        let mut status = ReceiverStatus::Unavailable("stopped".into());
+        assert!(!status.replace(ReceiverStatus::NoNetwork, false));
+    }
+    #[test]
     fn screen_visibility_cannot_cross_canceled_or_replaced_owner() {
         let mut transition = MediaTransitions::default();
         transition.reset_screen(7);
@@ -1785,18 +2135,16 @@ mod tests {
                 receive.try_recv().unwrap();
                 budget.consumed();
             }
-            assert_eq!(pump_wait_ms(true, budget.exhausted()), 0);
+            assert_eq!(pump_wait_ms(budget.exhausted()), 0);
             let mut next = DrainBudget::new(limit);
             while receive.try_recv().is_ok() {
                 next.consumed();
             }
             assert_eq!(next.received, 1);
-            assert_eq!(pump_wait_ms(true, next.exhausted()), 1000);
+            assert_eq!(pump_wait_ms(next.exhausted()), 1000);
         }
-        assert_eq!(pump_wait_ms(false, false), 25);
-        assert_eq!(pump_wait_ms(false, true), 0);
         // Backpressure without consumed messages waits for the native deadline.
-        assert_eq!(pump_wait_ms(true, DrainBudget::new(2).exhausted()), 1000);
+        assert_eq!(pump_wait_ms(DrainBudget::new(2).exhausted()), 1000);
     }
     fn synthetic_audio(index: u16) -> Media {
         Media::Audio {
@@ -1858,7 +2206,7 @@ mod tests {
                 capacity_stops += 1;
                 // Even a retained pending-owner item cannot turn backpressure
                 // into a zero-timeout UI loop. The next engine event resumes it.
-                assert_eq!(pump_wait_ms(true, budget.backlog_possible(true)), 1000);
+                assert_eq!(pump_wait_ms(budget.backlog_possible(true)), 1000);
                 for _ in 0..8 {
                     assert_synthetic_audio(native.pop_front().unwrap(), played);
                     played += 1;

@@ -1,5 +1,5 @@
 param([switch]$Fetch,[ValidateRange(1,16)][int]$Jobs=8)
-# Experimental dependency build only. Never writes vendor/, target/ or dist/.
+# Pinned dependency build only. Never writes vendor/, target/ or dist/.
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $pins=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'ffmpeg-pins.json') | ConvertFrom-Json
@@ -99,7 +99,7 @@ try{
     # cannot be mistaken for GNU tar's host:archive remote syntax.
     & (Join-Path $env:SystemRoot 'System32/tar.exe') -xf $sourceArchive -C $deps
     if($LASTEXITCODE){throw 'Verified source extraction failed'}
-    $flags=@('--prefix=../ffmpeg-aac-msvc','--toolchain=msvc','--cc=clang-cl.exe','--host-cc=clang-cl.exe','--arch=x86_64','--target-os=win64','--disable-all','--disable-autodetect','--disable-network','--disable-programs','--disable-doc','--disable-shared','--enable-static','--enable-avcodec','--enable-avutil','--enable-decoder=aac','--disable-debug','--extra-cflags=-MD','--extra-cxxflags=-MD','--host-cflags=-MD')
+    $flags=@('--prefix=../ffmpeg-aac-msvc','--toolchain=msvc','--cc=clang-cl.exe','--host-cc=clang-cl.exe','--arch=x86_64','--target-os=win64','--disable-all','--disable-autodetect','--disable-network','--disable-programs','--disable-doc','--disable-shared','--enable-static','--enable-avcodec','--enable-avutil','--enable-decoder=aac','--disable-debug','--extra-cflags=-MT','--extra-cxxflags=-MT','--host-cflags=-MT')
     $shell=@'
 set -eu
 cd work/ffmpeg-build-msvc
@@ -118,4 +118,4 @@ make -r install > install.stdout.txt 2> install.stderr.txt
     $env:PATH=$saved.Path;$env:INCLUDE=$saved.Include;$env:LIB=$saved.Lib;$env:VSLANG=$saved.VsLang
     Pop-Location
 }
-Write-Output ('Experimental native AAC prefix: '+$prefix)
+Write-Output ('Native AAC prefix: '+$prefix)

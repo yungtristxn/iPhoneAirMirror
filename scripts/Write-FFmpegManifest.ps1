@@ -22,15 +22,15 @@ foreach($name in @('CONFIG_NETWORK','CONFIG_LIBFDK_AAC','CONFIG_GPL','CONFIG_VER
     if($configuration[$name] -ne 0){throw ('Unexpected FFmpeg capability: '+$name)}
 }
 $enabled=@(Get-Content -LiteralPath (Join-Path $BuildDirectory 'config_components.h') | Where-Object {$_ -match '^#define CONFIG_\w+ 1$'})
-if($enabled.Count -ne 1 -or $enabled[0] -ne '#define CONFIG_AAC_DECODER 1'){throw 'The experimental FFmpeg build must enable only the native AAC decoder'}
+if($enabled.Count -ne 1 -or $enabled[0] -ne '#define CONFIG_AAC_DECODER 1'){throw 'The FFmpeg build must enable only the native AAC decoder'}
 $nativeFlags=@(Get-Content -LiteralPath (Join-Path $BuildDirectory 'ffbuild/config.mak') | Where-Object {$_ -match '^(CC_IDENT|CC|CFLAGS|CPPFLAGS|X86ASM|X86ASMFLAGS|EXTRALIBS-avcodec|EXTRALIBS-avutil)='})
-if(-not($nativeFlags -match '^CFLAGS=.* -MD( |$)')){throw 'FFmpeg compiler flags do not request /MD'}
+if(-not($nativeFlags -match '^CFLAGS=.* -MT( |$)')){throw 'FFmpeg compiler flags do not request /MT'}
 $libraries=@{}
 foreach($name in @('avcodec','avutil')){
     $library=Join-Path $Prefix ('lib/'+$name+'.lib')
     $directives=@(& (Join-Path $CompilerDirectory 'dumpbin.exe') /directives $library)
     if($LASTEXITCODE){throw ('Cannot inspect runtime linkage: '+$library)}
-    if(-not($directives -match 'DEFAULTLIB:"?msvcrt\.lib') -or ($directives -match 'DEFAULTLIB:"?(libcmt|msvcrtd)')){throw ('Library is not release /MD: '+$library)}
+    if(-not($directives -match 'DEFAULTLIB:"?libcmt\.lib') -or ($directives -match 'DEFAULTLIB:"?(msvcrt|libcmtd)')){throw ('Library is not release /MT: '+$library)}
     $libraries[$name]=@{file=('lib/'+$name+'.lib');sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $library).Hash.ToLowerInvariant();size=(Get-Item -LiteralPath $library).Length}
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $Prefix 'config'),(Join-Path $Prefix 'licenses') | Out-Null
@@ -38,14 +38,14 @@ foreach($name in @('config.h','config_components.h')){Copy-Item -LiteralPath (Jo
 Copy-Item -LiteralPath (Join-Path $SourceDirectory 'COPYING.LGPLv2.1'),(Join-Path $SourceDirectory 'LICENSE.md') -Destination (Join-Path $Prefix 'licenses')
 $clang=Join-Path $root ('work/llvm-'+$pins.llvm.version+'/bin/clang-cl.exe')
 $record=@{
-    schemaVersion=1;source=$pins.source;target='x86_64-pc-windows-msvc';runtime='MD';configureFlags=$ConfigureFlags
+    schemaVersion=1;source=$pins.source;target='x86_64-pc-windows-msvc';runtime='MT';configureFlags=$ConfigureFlags
     compiler=@{family='clang-cl';version=(& $clang --version | Select-Object -First 1);msvcToolset=$MsvcToolset;windowsSdk=$WindowsSdk;flags=$nativeFlags}
     tools=@{llvm=$pins.llvm;nasm=$pins.nasm;make=$pins.make;gitBash=(& 'C:/Program Files/Git/bin/bash.exe' --version | Select-Object -First 1)}
     libraries=$libraries
     configuration=@{configFile='config/config.h';componentsFile='config/config_components.h';configSha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Prefix 'config/config.h')).Hash.ToLowerInvariant();componentsSha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Prefix 'config/config_components.h')).Hash.ToLowerInvariant()}
     enabled=@{decoders=@('aac');libraries=@('avcodec','avutil');assembly=$true;runtimeCpuDetection=$true;programs=@();encoders=@();parsers=@();demuxers=@();muxers=@();protocols=@();filters=@();bsfs=@();hwaccels=@();network=$false;externalCodecs=@()}
     builtUtc=[DateTime]::UtcNow.ToString('o');distributionApproved=$false
-    purpose='Local native-AAC decoder experiment; generated archives include generic avutil support, but no other media components are enabled. This manifest is not a distribution authorization or phone/audio acceptance.'
+    purpose='Native AAC decoder; generated archives include generic avutil support, but no other media components are enabled. This manifest is not a distribution authorization or phone/audio acceptance.'
 }
 $record | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Prefix 'airmirror-ffmpeg.json') -Encoding utf8
-Write-Output ('Verified native AAC-only /MD libraries: '+$Prefix)
+Write-Output ('Verified native AAC-only /MT libraries: '+$Prefix)

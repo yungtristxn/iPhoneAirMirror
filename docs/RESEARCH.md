@@ -142,7 +142,8 @@ imports [SetProcessDpiAwarenessContext](https://learn.microsoft.com/en-us/window
 This version gate prevents loader failure on earlier Windows 10 builds; it is
 not physical validation across every Windows version admitted by the installer.
 
-The per-user installer uses Inno Setup 6.7.1. Its file callbacks catch script
+The per-user installer uses Inno Setup 6.7.3 (its 6.7.2/6.7.3 changes leave the
+Setup engine and script callbacks alone). Its file callbacks catch script
 exceptions, so raising from AfterInstall is not a rollback/failure contract.
 Preflight extracts the same EXE to temporary storage and prepares it before
 application writes. A later installed-file preparation failure sets a nonzero

@@ -726,6 +726,7 @@ static int probe_ui_artwork(App* app,const char* directory) {
     if(!path.empty()){
         app->shell.set_status(1,L"");file=path+L"/connecting.png";hr=app->chrome.layout(app->shell,file.c_str());
         if(FAILED(hr))return 0;
+        for(int notice:{7,8,9}){app->shell.set_status(notice,L"");file=path+(notice==7?L"/no-network.png":notice==8?L"/port-in-use.png":L"/not-visible.png");hr=app->chrome.layout(app->shell,file.c_str());if(FAILED(hr))return 0;}
         app->shell.set_status(0,L"");
         SetWindowPos(app->window,nullptr,0,0,364,774,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         file=path+L"/startup-idle.png";hr=app->chrome.layout(app->shell,file.c_str());if(FAILED(hr))return 0;

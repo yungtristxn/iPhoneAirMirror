@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cwchar>
+#include <iterator>
 #include "ui_icons.h"
 
 namespace idle_colors {
@@ -17,7 +18,6 @@ inline HRESULT draw_idle_artwork(ID2D1RenderTarget* canvas,IDWriteFactory* writi
     using Microsoft::WRL::ComPtr;
     const float w=viewport.right+viewport.left,h=viewport.bottom+viewport.top;
     const bool narrow=w<240*scale,tiny=w<160*scale,short_window=h<260*scale;
-    const bool connecting=state==1;
     ComPtr<ID2D1SolidColorBrush> brush;
     HRESULT hr=canvas->CreateSolidColorBrush(D2D1::ColorF(idle_colors::background),&brush);
     if(FAILED(hr))return hr;
@@ -49,13 +49,20 @@ inline HRESULT draw_idle_artwork(ID2D1RenderTarget* canvas,IDWriteFactory* writi
             brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
         return S_OK;
     };
-    const wchar_t* title=connecting?L"Connecting…":tiny?L"Ready":narrow?L"Ready to\nmirror":L"Ready to mirror";
+    struct Text {const wchar_t *title,*narrow_title,*tiny_title,*hint,*narrow_hint,*tiny_hint;};
+    static constexpr Text texts[]={
+        {L"Ready to mirror",L"Ready to\nmirror",L"Ready",L"Open Screen Mirroring\nand choose iPhone Air Mirror.",L"Screen Mirroring\niPhone Air Mirror",L"Connect\nfrom iPhone"},
+        {L"Connecting…",L"Connecting…",L"Connecting…",L"Your screen will appear here.",L"Your screen will\nappear here.",L""},
+        {L"No network",L"No network",L"No network",L"Connect this PC to the same\nnetwork as your iPhone.",L"Connect to your\niPhone's network.",L"Connect\nthis PC"},
+        {L"AirPlay is in use",L"AirPlay\nis in use",L"In use",L"Close the other AirPlay receiver\non this PC.",L"Close the other\nAirPlay receiver.",L"Close other\nreceiver"},
+        {L"Not visible",L"Not visible",L"Not visible",L"Network discovery failed.\nRetrying…",L"Network discovery\nfailed. Retrying…",L"Retrying…"}};
+    const Text& text=texts[state>=0&&state<int(std::size(texts))?state:0];
+    const wchar_t* title=tiny?text.tiny_title:narrow?text.narrow_title:text.title;
     const float title_top=cy-(short_window?40:24)*scale;
     const float title_bottom=title_top+(narrow&&!tiny?56:28)*scale;
     hr=label(title,tiny?16.0f:20.0f,28,21,title_top,title_bottom,idle_colors::primary,DWRITE_FONT_WEIGHT_SEMI_BOLD);
     if(FAILED(hr))return hr;
-    const wchar_t* hint=connecting?L"Your screen will appear here.":tiny?L"Connect\nfrom iPhone":
-        narrow?L"Screen Mirroring\niPhone Air Mirror":L"Open Screen Mirroring\nand choose iPhone Air Mirror.";
+    const wchar_t* hint=tiny?text.tiny_hint:narrow?text.narrow_hint:text.hint;
     const float hint_top=title_bottom+12*scale;
     return label(hint,tiny?12.0f:14.0f,20,15,hint_top,hint_top+44*scale,idle_colors::secondary,DWRITE_FONT_WEIGHT_NORMAL);
 }

@@ -1,7 +1,7 @@
 ; Generated constants/file entries come from Package-Installer.py after exhaustive
 ; portable-package verification. Compile through that script, not this file alone.
-#if Ver != EncodeVer(6, 7, 1)
-  #error The reviewed Inno Setup 6.7.1 compiler is required.
+#if Ver != EncodeVer(6, 7, 3)
+  #error The reviewed Inno Setup 6.7.3 compiler is required.
 #endif
 #include "package-config.iss"
 
@@ -18,40 +18,56 @@ ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.15063
 DisableDirPage=yes
 DisableProgramGroupPage=yes
+DisableReadyPage=yes
 AllowNetworkDrive=no
 AllowUNCPath=no
 AllowRootDirectory=no
-CloseApplications=no
+; The codec worker has no window, so it cannot be asked to close.
+CloseApplications=force
 RestartApplications=no
 SetupMutex=iPhoneAirMirror.Setup
 UninstallFilesDir={app}\uninstall
 UninstallDisplayIcon={app}\iPhoneAirMirror.exe
 UninstallDisplayName=iPhone Air Mirror
 UninstallRestartComputer=no
-LicenseFile={#PayloadDirectory}\LICENSE.md
-SetupIconFile={#PayloadDirectory}\source\assets\app-icon.ico
+SetupIconFile={#IconFile}
 OutputDir={#CompilerOutputDirectory}
 OutputBaseFilename={#CompilerOutputName}
 VersionInfoVersion={#NumericVersion}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductName=iPhone Air Mirror
 VersionInfoProductTextVersion={#AppVersion}
-Compression=lzma2/fast
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 #if TestOnly
 CreateUninstallRegKey=no
 UsePreviousAppDir=no
 UsePreviousGroup=no
+#else
+AppMutex=iPhoneAirMirror.App
 #endif
 
 #if !TestOnly
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Icons]
-Name: "{group}\iPhone Air Mirror"; Filename: "{app}\iPhoneAirMirror.exe"; Parameters: "--data-dir ""{localappdata}\iPhone Air Mirror"""; WorkingDir: "{app}"; Check: WorkerIsReady
-Name: "{autodesktop}\iPhone Air Mirror"; Filename: "{app}\iPhoneAirMirror.exe"; Parameters: "--data-dir ""{localappdata}\iPhone Air Mirror"""; WorkingDir: "{app}"; Tasks: desktopicon; Check: WorkerIsReady
+Name: "{autoprograms}\iPhone Air Mirror"; Filename: "{app}\iPhoneAirMirror.exe"; WorkingDir: "{app}"; Check: WorkerIsReady
+Name: "{autodesktop}\iPhone Air Mirror"; Filename: "{app}\iPhoneAirMirror.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: WorkerIsReady
+
+[Run]
+Filename: "{app}\iPhoneAirMirror.exe"; Description: "Open iPhone Air Mirror"; Flags: nowait postinstall skipifsilent; Check: WorkerIsReady
+#endif
+
+; Files the beta installed and 1.0 no longer needs. PrepareToInstall has already
+; proved that this folder belongs to iPhone Air Mirror.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\source"
+Type: files; Name: "{app}\installed-SHA256SUMS.txt"
+#if !TestOnly
+Type: files; Name: "{autoprograms}\iPhone Air Mirror\iPhone Air Mirror.lnk"
+Type: dirifempty; Name: "{autoprograms}\iPhone Air Mirror"
 #endif
 
 [Files]
@@ -59,7 +75,7 @@ Name: "{autodesktop}\iPhone Air Mirror"; Filename: "{app}\iPhoneAirMirror.exe"; 
 
 [Code]
 type
-  { Pinned Inno 6.7.1 uses a 32-bit Setup engine even for x64 install mode. }
+  { Pinned Inno 6.7.3 uses a 32-bit Setup engine even for x64 install mode. }
   TStartupInfo32 = record
     cb, Reserved, Desktop, Title, X, Y, XSize, YSize: LongWord;
     XCountChars, YCountChars, FillAttribute, Flags: LongWord;
@@ -157,7 +173,7 @@ begin
     try
       if CreateWorkerProcess(Filename, CommandLine, 0, 0, 0, $08000000, 0,
                              ExtractFileDir(Filename), Startup, ProcessInfo) = 0 then
-        Result := 'Could not prepare the restricted codec worker: ' + SysErrorMessage(DLLGetLastError)
+        Result := 'Could not prepare the audio decoder: ' + SysErrorMessage(DLLGetLastError)
       else begin
         CloseWorkerHandle(ProcessInfo.Thread);
         try
@@ -165,23 +181,23 @@ begin
           if WaitResult <> 0 then begin
             StopWorker(ProcessInfo.Process, 1460);
             WaitForWorker(ProcessInfo.Process, 5000);
-            Result := 'Restricted codec worker preparation exceeded its bounded wait or could not be monitored';
+            Result := 'Preparing the audio decoder took too long';
           end else if WorkerExitCode(ProcessInfo.Process, ResultCode) = 0 then
-            Result := 'Could not read the codec worker preparation result'
+            Result := 'Could not check the audio decoder'
           else if ResultCode <> 0 then
-            Result := Format('Restricted codec worker preparation failed (exit 0x%.8x)', [ResultCode]);
+            Result := Format('Preparing the audio decoder failed (0x%.8x)', [ResultCode]);
         finally
           CloseWorkerHandle(ProcessInfo.Process);
         end;
       end;
     except
-      Result := 'Could not prepare the restricted codec worker: ' + GetExceptionMessage;
+      Result := 'Could not prepare the audio decoder: ' + GetExceptionMessage;
     end;
   finally
     SetErrorMode(PreviousErrorMode);
   end;
   if Result <> '' then
-    Result := Result + '. Check folder permissions and the Microsoft Visual C++ v14 x64 runtime (https://aka.ms/vc14/vc_redist.x64.exe). Windows N also requires Microsoft''s Media Feature Pack for Media Foundation. No receiver was launched.';
+    Result := Result + '. Windows N needs Microsoft''s Media Feature Pack. Install it, then run setup again.';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -192,7 +208,7 @@ var
 begin
   Result := '';
   WorkerPrepared := False;
-  WorkerFailure := 'Required codec worker preparation did not complete.';
+  WorkerFailure := 'The audio decoder was not prepared.';
   if not TestBoundaryValid then begin
     Result := 'The test installer is restricted to its compiled workspace app/data paths. Directory overrides, inaccessible ancestors and directory links are refused.';
     Exit;
@@ -222,11 +238,6 @@ begin
     end;
     if Result <> '' then Exit;
   end;
-  if not FileExists(ExpandConstant('{sys}\MSVCP140.dll')) or
-     not FileExists(ExpandConstant('{sys}\VCRUNTIME140.dll')) or
-     not FileExists(ExpandConstant('{sys}\VCRUNTIME140_1.dll')) then
-    Result := 'The Microsoft Visual C++ v14 x64 Redistributable is required. Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again. This installer does not download or install system components.';
-  if Result <> '' then Exit;
   { PrepareToInstall failures stop setup before application files are changed.
     Probe the exact packaged executable bytes in the installer's temporary
     directory; the installed executable still needs its own separate ACL grant. }
@@ -234,7 +245,7 @@ begin
     ExtractTemporaryFile('iPhoneAirMirror-preflight.exe');
     Result := ProvisionExecutable(ExpandConstant('{tmp}\iPhoneAirMirror-preflight.exe'));
   except
-    Result := 'The packaged worker prerequisite could not be checked: ' + GetExceptionMessage;
+    Result := 'The audio decoder could not be checked: ' + GetExceptionMessage;
   end;
 end;
 
@@ -254,12 +265,12 @@ begin
     WorkerPrepared := WorkerFailure = '';
   except
     WorkerPrepared := False;
-    WorkerFailure := 'Installed worker preparation failed: ' + GetExceptionMessage;
+    WorkerFailure := 'Preparing the audio decoder failed: ' + GetExceptionMessage;
   end;
   if not WorkerPrepared then begin
     Log(WorkerFailure);
     SuppressibleMsgBox(WorkerFailure + #13#10 +
-      'Application files were copied but the app is not ready. Correct the permissions/runtime and rerun setup, or uninstall. Existing user data is retained.',
+      'The app is not ready. Run setup again.',
       mbError, MB_OK, IDOK);
   end;
 end;
@@ -279,10 +290,9 @@ begin
   if (CurPageID = wpFinished) and not WorkerPrepared then begin
     WizardForm.FinishedHeadingLabel.Caption := 'iPhone Air Mirror needs repair';
     WizardForm.FinishedLabel.Caption := WorkerFailure + #13#10#13#10 +
-      'Application files were copied, but required worker preparation failed. Rerun setup after fixing the problem, or uninstall. User data is retained.';
+      'The app is not ready. Run setup again.';
     WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
   end;
 end;
 
-{ No [Run], [UninstallRun], [InstallDelete] or [UninstallDelete] entries:
-  installation never launches reception or recursively deletes user data. }
+{ No [UninstallRun] or [UninstallDelete] entries: user data is never removed. }

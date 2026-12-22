@@ -15,7 +15,10 @@ unsafe extern "C" {
     fn am_show_error(message: *const c_char);
     fn am_now() -> f64;
     fn am_wait_socket_readable(socket: usize, timeout_ms: u32) -> i32;
-    fn am_open(hidden: i32) -> *mut c_void;
+    fn am_hostname(output: *mut c_char, cap: u32) -> i32;
+    fn am_single_instance() -> i32;
+    fn am_open(hidden: i32, saved: *const Preferences) -> *mut c_void;
+    fn am_preferences(app: *mut c_void, output: *mut Preferences);
     fn am_video_probe(app: *mut c_void, validate: extern "C" fn(*const u8, u32, u32) -> i32)
     -> i32;
     fn am_ui_probe(app: *mut c_void, directory: *const c_char) -> i32;
@@ -107,6 +110,32 @@ pub fn show_error(message: &str) {
     if let Ok(s) = CString::new(message) {
         unsafe { am_show_error(s.as_ptr()) }
     }
+}
+/// False when another receiver window exists and was brought to the front.
+pub fn single_instance() -> bool {
+    unsafe { am_single_instance() != 0 }
+}
+pub fn hostname() -> Result<String> {
+    let mut name = [0u8; 256];
+    ensure!(
+        unsafe { am_hostname(name.as_mut_ptr().cast(), name.len() as u32) } != 0,
+        "computer name is unavailable"
+    );
+    Ok(CStr::from_bytes_until_nul(&name)?.to_str()?.to_owned())
+}
+/// Window state kept between runs. Layout matches ShellPreferences in C++.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preferences {
+    pub volume: i32,
+    pub collapsed: i32,
+    pub topmost: i32,
+    pub sized: i32,
+    pub placed: i32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 pub fn now() -> f64 {
     unsafe { am_now() }
@@ -304,8 +333,14 @@ impl App {
     pub fn flush_audio(&self) {
         unsafe { am_flush_audio(self.0.as_ptr()) }
     }
-    pub fn open(hidden: bool) -> Result<Self> {
-        NonNull::new(unsafe { am_open(hidden.into()) })
+    pub fn preferences(&self) -> Preferences {
+        let mut saved = Preferences::default();
+        unsafe { am_preferences(self.0.as_ptr(), &mut saved) };
+        saved
+    }
+    pub fn open(hidden: bool, saved: Option<&Preferences>) -> Result<Self> {
+        let saved = saved.map_or(std::ptr::null(), |value| value as *const _);
+        NonNull::new(unsafe { am_open(hidden.into(), saved) })
             .map(Self)
             .ok_or_else(error)
     }
@@ -393,6 +428,9 @@ impl Drop for App {
     }
 }
 pub struct Discovery(NonNull<c_void>);
+// SAFETY: the native object is heap memory plus one event handle. Windows already
+// completes it from its own threads, and every call here has exclusive ownership.
+unsafe impl Send for Discovery {}
 impl Discovery {
     pub fn ready(&self) -> Result<bool> {
         match unsafe { am_discovery_status(self.0.as_ptr()) } {
@@ -492,8 +530,10 @@ fn decoded_reply(out: &[u8], generation: u64, samples_per_frame: usize) -> Resul
     ensure!(delay <= 4096, "AAC additional delay budget");
     Ok(DecodedAudio {
         pcm: out[12..]
-            .chunks_exact(2)
-            .map(|x| i16::from_le_bytes([x[0], x[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes))
             .collect(),
         additional_delay_samples: delay,
         generation,
@@ -719,7 +759,7 @@ pub fn worker_main() -> Result<()> {
                     reply[8..12].copy_from_slice(&delay.to_le_bytes());
                     for (value, bytes) in pcm[..n as usize]
                         .iter()
-                        .zip(reply[12..].chunks_exact_mut(2))
+                        .zip(reply[12..].as_chunks_mut::<2>().0)
                     {
                         bytes.copy_from_slice(&value.to_le_bytes());
                     }

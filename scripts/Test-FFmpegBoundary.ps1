@@ -58,7 +58,7 @@ try{
     $executable=Join-Path $output 'ffmpeg_boundary.exe'
     # Keep our sources strict; upstream's public C headers contain intentional
     # narrowed clipping helpers that warn when consumed as C++ with /W4.
-    $arguments=@('/nologo','/std:c++17','/EHsc','/MD','/O2','/W4','/WX','/external:W0',('/external:I'+(Join-Path $Prefix 'include')),('/Fo'+$output+'\'),('/Fe'+$executable))
+    $arguments=@('/nologo','/std:c++17','/EHsc','/MT','/O2','/W4','/WX','/external:W0',('/external:I'+(Join-Path $Prefix 'include')),('/Fo'+$output+'\'),('/Fe'+$executable))
     $arguments+=$sources
     $arguments+=@('/link','/MACHINE:X64')+$libraries+@('ole32.lib','user32.lib','bcrypt.lib')
     $result.phase='build'

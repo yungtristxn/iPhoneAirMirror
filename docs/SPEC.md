@@ -15,6 +15,8 @@ Confirmed 2026-10-21: the user wants their own minimal, efficient Windows AirPla
 - Windows Public/Private/Domain classification must not block startup. Select one
   active Ethernet/Wi-Fi RFC1918 IPv4 interface with a gateway; bind discovery and
   reception to that interface. No automatic network-profile or firewall changes.
+  Follow that interface while running: wait when there is none or the port is
+  taken, and listen and announce again after an address change or resume.
 - H.264 SDR compatibility plus capability-gated HEVC Main/8-bit 4:2:0 SDR
   mirroring. Default request 3840x2160/up-to-60 when native HEVC/GPU support exists;
   optional 1440/up-to-60 and H.264 1080/60. Sender chooses actual picture dimensions.
@@ -55,9 +57,14 @@ Confirmed 2026-10-21: the user wants their own minimal, efficient Windows AirPla
   expand chevron. Keyboard access remains available when collapsed.
 - Embedded multi-size application icon, including DPI-appropriate native window icons.
 - Ordinary-user runtime; close fully exits, deregisters discovery and closes sockets.
-- Worker executable access is provisioned explicitly by its owner/build/package
-  step; normal launches do not rewrite executable permissions. Read-only deployment
+- The codec worker needs one read/execute grant on its own executable. Setup adds
+  it, or the first launch of a copy. Later launches never rewrite it, and an
+  explicit denial is kept and reported. Read-only deployment
   uses a writable per-user data directory without weakening isolation.
+- Start without an audio output and continue once one appears; audio stays required
+  for mirroring. Keep the display awake only while the phone's picture is live.
+- One running copy per user; opening it again brings its window forward. Window
+  position, volume, controls and keep-on-top are remembered; mute is not.
 - Endpoint and graphics failures receive bounded owner-thread recovery attempts,
   a controlled session disconnect and a persistent actionable status if recovery
   cannot complete. Custom controls expose native accessibility semantics.
@@ -90,4 +97,4 @@ with a reconnect instruction rather than admitting canceled in-flight audio;
 real-phone pause/seek compatibility on the revised build remains a separate check.
 
 ## Dependency policy
-Record source URL, pinned revision/version, purpose and license for each imported component. Existing UxPlay-family code is an interoperability reference and may contain the previously identified unsafe paths. A different branch or wrapper is not evidence those paths are fixed. Original code is GPL-3.0-only; release-candidate packaging selects FFmpeg and includes matching source/notices. The FDK reference is not release packaged. See THIRD_PARTY.md.
+Record source URL, pinned revision/version, purpose and license for each imported component. Existing UxPlay-family code is an interoperability reference and may contain the previously identified unsafe paths. A different branch or wrapper is not evidence those paths are fixed. Original code is GPL-3.0-only; releases use FFmpeg and publish matching source and notices. The FDK reference is not release packaged. See THIRD_PARTY.md.
