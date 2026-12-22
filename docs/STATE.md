@@ -33,6 +33,19 @@ Logs and renders: local/v1/, local/installer-test-*/.
 VALIDATION.md belong to earlier builds, most recently the beta. Not exercised:
 network change and sleep on real hardware, production shortcuts and Apps entry.
 
+Published 2026-12-22 from commit d1a12dd, tag v1.0.0, marked Latest:
+https://github.com/yungtristxn/iPhoneAirMirror/releases/tag/v1.0.0
+Anonymous downloads match the local hashes. The exact packaged EXE passed the
+checks above, and the source ZIP rebuilds offline with an empty Cargo home (using
+the already built FFmpeg libraries).
+
+| Asset | SHA256 |
+|---|---|
+| Receiver EXE | d38aeee5b94346e34fa21ddad76580f8073136e0c1a2cf5570160764f5007acf |
+| windows-x64-setup.exe | 5f2215672e869d799d5c08e60262eacb0b665882ce122aba2c820e4a9c17b64c |
+| windows-x64-portable.zip | 94753bb93851c34feeaca2d70dbc769e479412af00106aed411f1ce1d93777fe |
+| source.zip | ae5366b4182c2df1c023df581ad3029ad9e4bb420c204ca84ead2c1d23f2e225 |
+
 Next: mirror an iPhone with sound for 30 minutes on 1.0.0 and record the result.
 
 ## Limits
