@@ -25,6 +25,23 @@ and pre-release reviews; confirmed findings fixed.
 **1.1.0 has not been used with an iPhone yet.** Also not checked: a live theme
 switch in the running app, a screen reader, production shortcuts and Apps entry.
 
+Published 2026-12-23 from commit f1fa6dc, tag v1.1.0, marked Latest:
+https://github.com/yungtristxn/iPhoneAirMirror/releases/tag/v1.1.0
+Anonymous downloads match the local hashes. The exact packaged EXE passed the
+media, control, lifecycle, profile and worker checks, the test-only installer passed
+its lifecycle, and the source ZIP rebuilds offline with an empty Cargo home (using
+the already built FFmpeg libraries). The HAP loopback passed on its own build.
+
+| Asset | SHA256 |
+|---|---|
+| Receiver EXE | dfcf33e3000e0de36e79da33f8ada3254a3b3b7d005cdcbd3caaf03c665bdc78 |
+| windows-x64-setup.exe | db668b9c2e9a3cfbfbf800029e0274bd05f62ca4cff2062b85bbd278595ca196 |
+| windows-x64-portable.zip | 425f50704b893d363ed139c87b17b4d9d8ff3ced4b9922aec34d4d71596f589d |
+| source.zip | a8c4111428931874032a6c119011b59bb2762b5bf0702d042dde0919dbdd0125 |
+
+Known: the EXE contains this build PC's folder paths, from FFmpeg and Rust panic
+locations, as in 1.0.0. Remap them at build time in a later release.
+
 Next: mirror an iPhone with sound for 30 minutes on 1.1.0 and record the result.
 
 ## 1.0.0
