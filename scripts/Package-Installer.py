@@ -31,6 +31,11 @@ portable = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(portable)
 require, sha, reject_links = portable.require, portable.sha, portable.reject_links
 MAX_FILES, MAX_MANIFEST_BYTES = 20000, 4 * 1024 * 1024
+# The engine ISCC embeds when WizardStyle uses a custom style, as "dynamic" does.
+SETUP_ENGINE = "SetupCustomStyle.e32"
+# From scripts/Generate-Icon.py: one file per display scale, named by pixel width.
+WIZARD_IMAGES = {"WizardLargeImages": ("large-164.png", "large-219.png", "large-273.png", "large-350.png"),
+                 "WizardSmallImages": ("small-58.png", "small-77.png", "small-97.png", "small-124.png")}
 
 
 def relative_name(value):
@@ -177,6 +182,21 @@ def stage_payload(directory, hashes, scratch, app_id):
     return payload
 
 
+def stage_wizard_images(scratch):
+    """Copy Setup's images beside the staged script, which names them relatively."""
+    hashes = {}
+    for name in (name for names in WIZARD_IMAGES.values() for name in names):
+        image = scratch / "wizard" / name
+        portable.copy(ROOT / "assets/installer" / name, image)
+        with image.open("rb") as stream:
+            header = stream.read(24)
+        require(len(header) == 24 and header[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+                and struct.unpack_from(">I", header, 16)[0] == int(re.search(r"\d+", name)[0]),
+                f"Setup image is not a PNG of its named width: {name}")
+        hashes[name] = sha(image)
+    return hashes
+
+
 def compiler_files(payload, scratch, record, isolated_root):
     require(not any(c in str(scratch) for c in '"{}\r\n'), "Unsupported compiler workspace path")
     app_id = TEST_APP_ID if isolated_root else APP_ID
@@ -185,7 +205,8 @@ def compiler_files(payload, scratch, record, isolated_root):
               "PayloadDirectory": str(payload), "CompilerOutputDirectory": str(scratch / "output"),
               "CompilerOutputName": "installer-test-only" if isolated_root else "installer",
               "InstallDirectory": str(isolated_root / "app") if isolated_root else r"{localappdata}\Programs\iPhone Air Mirror",
-              "OwnerMarkerSha256": sha(payload / "installation-owner.txt")}
+              "OwnerMarkerSha256": sha(payload / "installation-owner.txt"),
+              **{key: ",".join("wizard\\" + name for name in names) for key, names in WIZARD_IMAGES.items()}}
     if isolated_root:
         config["TestInstallDirectoryPascal"] = str(isolated_root / "app").replace("'", "''")
         config["TestDataDirectoryPascal"] = str(isolated_root / "data").replace("'", "''")
@@ -226,7 +247,7 @@ def main():
     require(isolated is not None or record["source"]["dirty"] is False, "Installers for release require a clean commit")
     reject_links(args.iscc)
     require(args.iscc.is_file(), "Install the reviewed Inno Setup 6.7.3 compiler before compiling")
-    setup_engine = args.iscc.parent / "Setup.e32"
+    setup_engine = args.iscc.parent / SETUP_ENGINE
     reject_links(setup_engine)
     verify_setup_machine(setup_engine)
     scratch = ROOT / "work" / ("installer-package-" + uuid.uuid4().hex[:12])
@@ -234,6 +255,7 @@ def main():
     scratch.mkdir(parents=True, exist_ok=False)
     app_id = TEST_APP_ID if isolated else APP_ID
     payload = stage_payload(directory, hashes, scratch, app_id)
+    image_hashes = stage_wizard_images(scratch)
     script, compiled = compiler_files(payload, scratch, record, isolated)
     result = subprocess.run([str(args.iscc), str(script)], stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=900,
@@ -254,6 +276,7 @@ def main():
                "source": record["source"], "compilerSha256": sha(args.iscc),
                "setupEngineSha256": sha(setup_engine), "setupPeMachine": "i386; installs AMD64 application on x64 OS only",
                "installerScriptSha256": sha(ROOT / "scripts/installer/iPhoneAirMirror.iss"),
+               "wizardImagesSha256": image_hashes,
                "checks": ["exhaustive portable checksums", "complete matching source archive", "x64 FFmpeg legacy identity",
                           "same executable bytes", "Inno per-file compile hashes", "unchanged portable input", "actual Authenticode status"],
                "installationPolicy": "Per-user; optional launch; no network/security changes; user data is never removed",

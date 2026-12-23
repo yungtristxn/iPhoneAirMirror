@@ -730,6 +730,7 @@ static int probe_ui_artwork(App* app,const char* directory) {
         app->shell.set_status(0,L"");
         SetWindowPos(app->window,nullptr,0,0,364,774,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         file=path+L"/startup-idle.png";hr=app->chrome.layout(app->shell,file.c_str());if(FAILED(hr))return 0;
+        file=path+L"/startup-idle-200.png";hr=app->chrome.layout(app->shell,file.c_str(),nullptr,2/app->shell.dpi_scale());if(FAILED(hr))return 0;
         SetWindowPos(app->window,nullptr,0,0,176,360,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         file=path+L"/narrow-idle.png";hr=app->chrome.layout(app->shell,file.c_str());if(FAILED(hr))return 0;
         SendMessageW(app->window,PhoneShell::WM_FORMAT,1920,1080);

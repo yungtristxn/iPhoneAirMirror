@@ -273,6 +273,7 @@ fn main() {
         "windowscodecs",
         "gdiplus",
         "dwmapi",
+        "uxtheme",
         "comctl32",
         "ole32",
         "oleaut32",

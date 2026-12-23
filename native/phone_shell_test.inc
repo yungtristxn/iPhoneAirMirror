@@ -7,7 +7,14 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     auto point=[&](int button){return MAKELPARAM(int((button==4?arrow_x_:rail_x_+38)*dpi_scale()),int((button==4?control_layout::arrow_y:control_layout::row_center(button))*dpi_scale()));};
     auto click=[&](int button){LPARAM p=point(button);palette_proc(palette_,WM_LBUTTONDOWN,MK_LBUTTON,p);palette_proc(palette_,WM_LBUTTONUP,0,p);};
     auto hover=[&](){palette_proc(palette_,WM_MOUSEMOVE,0,point(0));palette_proc(palette_,WM_MOUSEHOVER,0,point(0));};
-    auto save=[&](const wchar_t* name,float scale=0){return directory&&*directory?paint_palette((std::wstring(directory)+L"/"+name).c_str(),scale):S_OK;};
+    // Every control state is exported in both Windows themes.
+    auto save=[&](const wchar_t* name,float scale=0){
+        if(!directory||!*directory)return S_OK;
+        const bool theme=dark_;HRESULT result=S_OK;
+        for(bool dark:{false,true}){dark_=dark;const HRESULT hr=paint_palette((std::wstring(directory)+(dark?L"/dark-":L"/")+name).c_str(),scale);if(FAILED(hr))result=hr;}
+        dark_=theme;return result;
+    };
+    auto tip=[&](int button){return std::wstring(tooltip_text_[button]);};
     auto ratio=[&](){RECT r;GetWindowRect(window,&r);float rim=float(2*rim_pixels(dpi_scale()));return (r.right-r.left-rim)/(r.bottom-r.top-rim);};
     UI_REQUIRE(FindResourceW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_AIRMIRRORLITE),RT_GROUP_ICON));
     UI_REQUIRE(SendMessageW(window,WM_GETICON,ICON_SMALL,0)&&SendMessageW(window,WM_GETICON,ICON_BIG,0));
@@ -18,14 +25,16 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
         if(info.hbmColor)DeleteObject(info.hbmColor);if(info.hbmMask)DeleteObject(info.hbmMask);DestroyIcon(icon);UI_REQUIRE(ok);
     }
     UI_REQUIRE((GetWindowLongPtrW(window,GWL_STYLE)&WS_CAPTION)==0);
+    // The status card fits even a narrow phone, clear of its rail, for the
+    // longest accepted message; short messages stay compact.
     for(float scale:{1.0f,1.25f,2.0f}){
-        RECT area{0,0,3840,2160},phone{300,200,300+LONG(166*scale),200+LONG(600*scale)};
-        auto card=status_card_size(phone,area,scale);const int card_left=phone.left+(phone.right-phone.left-card.width)/2;
+        RECT area{0,0,3840,2160},phone{300,200,300+LONG(166*scale),200+LONG(600*scale)};StatusPainter card;
+        int width=StatusPainter::width_for(phone,area,scale),tall=0,compact=0;const int left=phone.left+(phone.right-phone.left-width)/2;
         auto rail=palette_placement(phone,area,scale,false,false,false);
-        UI_REQUIRE(card.compact&&card.width<phone.right-phone.left&&card.height==int(196*scale));
-        UI_REQUIRE(card_left>=phone.left&&card_left+card.width<=phone.right&&card_left+card.width<rail.x);
-        phone.right=phone.left+LONG(400*scale);card=status_card_size(phone,area,scale);
-        UI_REQUIRE(!card.compact&&card.width==int(340*scale)&&card.height==int(138*scale));
+        UI_REQUIRE(left>=phone.left&&left+width<=phone.right&&left+width<rail.x);
+        UI_REQUIRE(SUCCEEDED(card.measure(L"Mirroring stopped",std::wstring(256,L'W'),L"Press Esc to dismiss.",width,scale,tall))&&tall<2048);
+        phone.right=phone.left+LONG(400*scale);width=StatusPainter::width_for(phone,area,scale);UI_REQUIRE(width==int(300*scale));
+        UI_REQUIRE(SUCCEEDED(card.measure(L"No audio output",L"Connect speakers or headphones.",L"",width,scale,compact))&&compact<100*scale&&compact<tall);
     }
     // The rail remains inside each work area even when neither external side
     // fits (the original 1830-wide window at the left edge is included).
@@ -39,7 +48,7 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     }
     RECT client,outer;GetClientRect(window,&client);GetWindowRect(window,&outer);
     UI_REQUIRE(client.right==outer.right-outer.left&&client.bottom==outer.bottom-outer.top);
-    set_volume(.65f);click(0);UI_REQUIRE(muted&&gain()==0);click(0);UI_REQUIRE(!muted&&std::abs(gain()-.65f)<.001f);
+    set_volume(.65f);click(0);UI_REQUIRE(muted&&gain()==0&&tip(0)==L"Unmute (M)");click(0);UI_REQUIRE(!muted&&std::abs(gain()-.65f)<.001f&&tip(0)==L"Mute (M)");
     // Passing over the speaker must not open the flyout; stale hover is ignored.
     palette_proc(palette_,WM_MOUSEMOVE,0,point(0));UI_REQUIRE(hover_pending_&&!popup_);
     palette_proc(palette_,WM_MOUSEMOVE,0,point(1));UI_REQUIRE(!hover_pending_&&!popup_);
@@ -48,17 +57,18 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     // Crossing below the flyout can keep the same hovered reset button. The
     // leave grace follows the volume zone, independently of button changes.
     const int rail_center=int((rail_x_+38)*dpi_scale());
-    palette_proc(palette_,WM_MOUSEMOVE,0,MAKELPARAM(rail_center,int(80*dpi_scale())));
+    palette_proc(palette_,WM_MOUSEMOVE,0,MAKELPARAM(rail_center,int((control_layout::flyout_bottom-3)*dpi_scale())));
     UI_REQUIRE(hot_==1&&!hide_volume_pending_);
     palette_proc(palette_,WM_MOUSEMOVE,0,MAKELPARAM(rail_center,int(96*dpi_scale())));
     UI_REQUIRE(hot_==1&&hide_volume_pending_);
     // A queued timer from an earlier hover must not shorten the new grace time.
     palette_proc(palette_,WM_TIMER,HIDE_VOLUME,0);UI_REQUIRE(hide_volume_pending_&&popup_);
     palette_proc(palette_,WM_MOUSEMOVE,0,point(0));UI_REQUIRE(!hide_volume_pending_&&popup_);
-    POINT slider{int((flyout_x_+106)*dpi_scale()),int(58*dpi_scale())};UI_REQUIRE(slider_hit(slider)&&volume_zone(slider));
-    UI_REQUIRE(!slider_hit({int((flyout_x_+106)*dpi_scale()),int(24*dpi_scale())}));
+    const int slider_middle=(control_layout::slider_left+control_layout::slider_right)/2;
+    POINT slider{int((flyout_x_+slider_middle)*dpi_scale()),int(control_layout::slider_y*dpi_scale())};UI_REQUIRE(slider_hit(slider)&&volume_zone(slider));
+    UI_REQUIRE(!slider_hit({int((flyout_x_+control_layout::flyout_width-20)*dpi_scale()),slider.y})&&!slider_hit({slider.x,int(control_layout::flyout_bottom*dpi_scale())}));
     palette_proc(palette_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(slider.x,slider.y));UI_REQUIRE(dragging_slider_&&std::abs(volume-.5f)<.02f);
-    palette_proc(palette_,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(int((flyout_x_+188)*dpi_scale()),slider.y));UI_REQUIRE(volume==1);
+    palette_proc(palette_,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(int((flyout_x_+control_layout::slider_right)*dpi_scale())+1,slider.y));UI_REQUIRE(volume==1);
     palette_proc(palette_,WM_LBUTTONUP,0,MAKELPARAM(slider.x,slider.y));UI_REQUIRE(!dragging_slider_);
     // An ordinary release preserves the open flyout. Losing capture to another
     // window cancels the interaction and removes the pressed state immediately.
@@ -68,7 +78,7 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     // Dismissing a flyout during a drag also ends that interaction. Late pointer
     // movement/release must neither adjust the hidden slider nor click a button.
     for(bool cancel_message:{false,true}){
-        hover();slider={int((flyout_x_+106)*dpi_scale()),int(58*dpi_scale())};
+        hover();slider={int((flyout_x_+slider_middle)*dpi_scale()),int(control_layout::slider_y*dpi_scale())};
         palette_proc(palette_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(slider.x,slider.y));UI_REQUIRE(dragging_slider_);
         if(cancel_message)palette_proc(palette_,WM_CANCELMODE,0,0);else key(VK_ESCAPE);
         UI_REQUIRE(!dragging_slider_&&pressed_==-1&&!popup_&&!disconnect);
@@ -85,7 +95,7 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     wheel(-60);wheel(60);UI_REQUIRE(std::abs(volume-.55f)<.001f&&wheel_delta_==0);
     wheel(-240);UI_REQUIRE(std::abs(volume-.45f)<.001f&&wheel_delta_==0);
     hover();UI_REQUIRE(popup_);
-    slider={int((flyout_x_+106)*dpi_scale()),int(58*dpi_scale())};
+    slider={int((flyout_x_+slider_middle)*dpi_scale()),int(control_layout::slider_y*dpi_scale())};
     pointer_volume(slider.x);UI_REQUIRE(!muted&&std::abs(volume-.5f)<.02f);
     UI_REQUIRE(SUCCEEDED(save(L"volume.png")));UI_REQUIRE(SUCCEEDED(save(L"volume-125.png",1.25f)));UI_REQUIRE(SUCCEEDED(save(L"volume-200.png",2)));
     click(0);UI_REQUIRE(muted);UI_REQUIRE(SUCCEEDED(save(L"muted.png")));click(0);
@@ -94,8 +104,13 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     for(int i=0;i<25;++i)key(VK_UP);UI_REQUIRE(volume==1);
     hot_=-1;keyboard_focus_=-1;place_palette();
     UI_REQUIRE(SUCCEEDED(save(L"controls.png")));UI_REQUIRE(SUCCEEDED(save(L"controls-125.png",1.25f)));UI_REQUIRE(SUCCEEDED(save(L"controls-200.png",2)));
+    hot_=2;UI_REQUIRE(SUCCEEDED(save(L"hover.png")));
     hot_=3;UI_REQUIRE(SUCCEEDED(save(L"close-hover.png")));
-    hot_=-1;keyboard_focus_=2;UI_REQUIRE(SUCCEEDED(save(L"keyboard-focus.png")));keyboard_focus_=-1;
+    hot_=-1;keyboard_focus_=2;UI_REQUIRE(SUCCEEDED(save(L"keyboard-focus.png")));
+    // The ring belongs to the keyboard: other windows and the mouse remove it.
+    main_proc(window,WM_KILLFOCUS,0,0);UI_REQUIRE(palette_surface_->artwork.focus==-1&&keyboard_focus_==2);
+    main_proc(window,WM_SETFOCUS,0,0);UI_REQUIRE(palette_surface_->artwork.focus==2);
+    click(0);click(0);UI_REQUIRE(keyboard_focus_==-1&&palette_surface_->artwork.focus==-1&&!muted);
     // Accessibility and mouse input agree for the independent rail disclosure control.
     AccessibilityRequest control_snapshot;accessibility_request(control_snapshot);
     UI_REQUIRE(SUCCEEDED(control_snapshot.result));RECT rail_bounds;GetWindowRect(palette_,&rail_bounds);
@@ -121,7 +136,7 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
         UI_REQUIRE(user_sized_);SetWindowPos(window,nullptr,proposed.left,proposed.top,proposed.right-proposed.left,proposed.bottom-proposed.top,SWP_NOZORDER|SWP_NOACTIVATE);
         UI_REQUIRE(std::abs(ratio()-float(format.first)/format.second)<.01f);click(1);UI_REQUIRE(!user_sized_);
     }
-    click(2);UI_REQUIRE(fullscreen);GetWindowRect(window,&outer);MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor);UI_REQUIRE(EqualRect(&outer,&monitor.rcMonitor));main_proc(window,WM_FORMAT,1920,1080);key(VK_ESCAPE);
+    click(2);UI_REQUIRE(fullscreen&&tip(2)==L"Exit fullscreen (F11)");GetWindowRect(window,&outer);MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor);UI_REQUIRE(EqualRect(&outer,&monitor.rcMonitor));main_proc(window,WM_FORMAT,1920,1080);key(VK_ESCAPE);
     UI_REQUIRE(!fullscreen&&std::abs(ratio()-1920.0f/1080)<.01f);
     UI_REQUIRE((GetWindowLongPtrW(window,GWL_STYLE)&WS_CAPTION)==0);
     UI_REQUIRE(toggles_fullscreen(SC_MAXIMIZE,false,false));
@@ -227,12 +242,15 @@ HRESULT PhoneShell::test_on_ui_thread(const wchar_t* directory){
     set_status(5,L"Listener unavailable");set_status(0,L"Ready");UI_REQUIRE(!dismiss_error()&&status==5);
     set_status(4,L"Late session error");UI_REQUIRE(status==5&&status_message()==L"Listener unavailable");
     set_status(3,L"");set_status(6,L"");set_status(7,L"");UI_REQUIRE(status==0&&idle_state()==2);
+    // Screen readers get the waiting text, and never beside a failure.
+    auto idle_reported=[&](){AccessibilityRequest query;accessibility_request(query);return query.snapshot.idle;};
+    UI_REQUIRE(idle_reported()==2);set_status(4,L"Synthetic");UI_REQUIRE(idle_reported()==-1);set_status(6,L"");
     set_status(8,L"");UI_REQUIRE(idle_state()==3);set_status(9,L"");UI_REQUIRE(idle_state()==4);set_status(1,L"");UI_REQUIRE(idle_state()==1);set_status(0,L"");UI_REQUIRE(idle_state()==0);
     set_status(5,L"Listener unavailable");
     status_dismissed=false;set_status(3,L"Restoring Windows playback");UI_REQUIRE(status==3);set_status(6,L"");UI_REQUIRE(status<3&&status_dismissed.exchange(false));
     if(directory&&*directory){
-        set_status(5,L"Connect speakers or headphones to continue.",L"No audio output");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-audio.png").c_str())));
-        set_status(3,L"");set_status(4,L"The video stream stopped. Reconnect your iPhone.");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-error.png").c_str())));
+        set_status(5,L"Connect speakers or headphones.",L"No audio output");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-audio.png").c_str())));
+        set_status(3,L"");set_status(4,L"Reconnect your iPhone.");UI_REQUIRE(SUCCEEDED(paint_status_panel((std::wstring(directory)+L"/status-error.png").c_str())));
         set_status(6,L"");
     }
     set_status(4,std::wstring(300,L'x')+L"\n");UI_REQUIRE(status_message().size()==256);set_status(6,L"");

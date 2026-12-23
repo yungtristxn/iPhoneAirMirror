@@ -15,7 +15,7 @@ struct AccessibilitySnapshot {
     std::array<bool,9> visible{};
     bool collapsed=false,muted=false,fullscreen=false,window_focused=false;
     double volume=100;
-    int focus=0,status=0;
+    int focus=0,status=0,idle=0; // idle: idle_state(), or -1 without that screen
     std::wstring reason;
 };
 struct AccessibilityRequest {

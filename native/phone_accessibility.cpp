@@ -29,10 +29,18 @@ std::vector<int> children(int parent,const AccessibilitySnapshot& state){
 }
 std::wstring name(int id,const AccessibilitySnapshot& s){
     switch(id){case 0:return L"iPhone Air Mirror";case 1:return L"Mute audio";case 2:return L"Default size";
-    case 3:return L"Fullscreen";case 4:return L"Close iPhone Air Mirror";case 5:return s.collapsed?L"Show controls":L"Hide controls";
-    case 6:return L"Volume";case 7:return s.reason;case 8:return L"Quick controls";default:return L"";}
+    case 3:return L"Fullscreen";case 4:return L"Close iPhone Air Mirror";case 5:return L"Show controls";
+    case 6:return L"Volume";case 7:return s.reason;case 8:return L"Controls";default:return L"";}
 }
-int toggle(int id,const AccessibilitySnapshot& s){return id==1?s.muted:id==3?s.fullscreen:!s.collapsed;}
+// The waiting screen is a picture, so its text is repeated here.
+const wchar_t* idle_help(int state){
+    switch(state){case 0:return L"On your iPhone, open Screen Mirroring and choose iPhone Air Mirror.";case 1:return L"Connecting.";
+    case 2:return L"No network. Connect this PC to the same network as your iPhone.";
+    case 3:return L"AirPlay is in use. Close the other AirPlay receiver on this PC.";
+    case 4:return L"Your iPhone can't find this PC. Retrying.";default:return L"";}
+}
+const wchar_t* shortcut(int id){static constexpr const wchar_t* keys[]={L"",L"M",L"0",L"F11",L"Alt+F4",L"C"};return id>=1&&id<=5?keys[id]:L"";}
+int toggle(int id,const AccessibilitySnapshot& s){return id==1?s.muted||s.volume<=0:id==3?s.fullscreen:!s.collapsed;}
 class Provider final:public IRawElementProviderSimple,public IRawElementProviderFragment,public IRawElementProviderFragmentRoot,
     public IInvokeProvider,public IToggleProvider,public IRangeValueProvider {
     std::atomic<ULONG> references_{1};
@@ -80,7 +88,8 @@ public:
         case UIA_IsEnabledPropertyId:boolean(true);break;
         case UIA_IsControlElementPropertyId:case UIA_IsContentElementPropertyId:boolean(true);break;
         case UIA_IsOffscreenPropertyId:boolean(!s.visible[id_]);break;
-        case UIA_HelpTextPropertyId:return text(id_==0?L"On your iPhone, open Control Center, choose Screen Mirroring, then select iPhone Air Mirror. Both devices must be on the same local network.":id_==1?L"Toggle local playback mute. Arrow keys adjust volume.":id_==2?L"Restore the default window size. Keyboard shortcut: 0.":id_==6?L"Local playback volume, from 0 to 100 percent.":L"");
+        case UIA_HelpTextPropertyId:return text(id_==0?idle_help(s.idle):id_==1?L"Arrow keys change the volume.":L"");
+        case UIA_AcceleratorKeyPropertyId:return text(shortcut(id_));
         case UIA_LiveSettingPropertyId:if(id_==7)integer(Polite);break;
         }return S_OK;
     }
@@ -189,6 +198,8 @@ void PhoneAccessibility::changed(){
                 else{before.vt=after.vt=VT_I4;before.lVal=toggle(id,previous_);after.lVal=toggle(id,now);}
                 if(id==6?before.dblVal!=after.dblVal:before.lVal!=after.lVal)UiaRaiseAutomationPropertyChangedEvent(node.Get(),id==6?UIA_RangeValueValuePropertyId:UIA_ToggleToggleStatePropertyId,before,after);
             }
+            if(now.idle!=previous_.idle){VARIANT before{},after{};before.vt=after.vt=VT_BSTR;before.bstrVal=SysAllocString(idle_help(previous_.idle));after.bstrVal=SysAllocString(idle_help(now.idle));
+                UiaRaiseAutomationPropertyChangedEvent(root_.Get(),UIA_HelpTextPropertyId,before,after);VariantClear(&before);VariantClear(&after);}
             if(now.window_focused&&(!previous_.window_focused||now.focus!=previous_.focus)){ComPtr<IRawElementProviderSimple> node;node.Attach(provider_for_test(now.focus));UiaRaiseAutomationEvent(node.Get(),UIA_AutomationFocusChangedEventId);}
             if(now.status>=3&&(now.status!=previous_.status||now.reason!=previous_.reason)){ComPtr<IRawElementProviderSimple> node;node.Attach(provider_for_test(7));UiaRaiseAutomationEvent(node.Get(),UIA_LiveRegionChangedEventId);}
         }

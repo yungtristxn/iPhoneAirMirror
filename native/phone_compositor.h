@@ -84,21 +84,47 @@ struct PhoneCompositor {
         ComPtr<IWICBitmapEncoder> encoder;CHECK(factory->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder));CHECK(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache));
         ComPtr<IWICBitmapFrameEncode> bitmap;CHECK(encoder->CreateNewFrame(&bitmap,nullptr));CHECK(bitmap->Initialize(nullptr));CHECK(bitmap->SetSize(desc.Width,desc.Height));
         WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;CHECK(bitmap->SetPixelFormat(&format));
+        // The surface is premultiplied, PNG is not.
         D3D11_MAPPED_SUBRESOURCE mapped{};CHECK(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));
-        HRESULT hr=bitmap->WritePixels(desc.Height,mapped.RowPitch,mapped.RowPitch*desc.Height,static_cast<BYTE*>(mapped.pData));context->Unmap(staging.Get(),0);CHECK(hr);
+        ComPtr<IWICBitmap> pixels;HRESULT hr=factory->CreateBitmapFromMemory(desc.Width,desc.Height,GUID_WICPixelFormat32bppPBGRA,mapped.RowPitch,mapped.RowPitch*desc.Height,static_cast<BYTE*>(mapped.pData),&pixels);context->Unmap(staging.Get(),0);CHECK(hr);
+        ComPtr<IWICBitmapSource> straight;CHECK(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA,pixels.Get(),&straight));CHECK(bitmap->WriteSource(straight.Get(),nullptr));
         CHECK(bitmap->Commit());return encoder->Commit();
     }
-    HRESULT layout(PhoneShell& shell,const wchar_t* diagnostic_path=nullptr,ID3D11Texture2D* idle_readback=nullptr) {
+    // A narrow metal edge around a black bezel, both outside the video rectangle.
+    // Whole-pixel widths keep the straight sides sharp at every display scale.
+    HRESULT draw_frame(ID2D1RenderTarget* canvas,ID2D1SolidColorBrush* brush,float w,float h,float radius,float rim,float s){
+        const D2D1_GRADIENT_STOP stops[]={{0,D2D1::ColorF(0x9c9c9f)},{1,D2D1::ColorF(0x68686b)}};
+        ComPtr<ID2D1GradientStopCollection> colors;CHECK(canvas->CreateGradientStopCollection(stops,ARRAYSIZE(stops),&colors));
+        ComPtr<ID2D1LinearGradientBrush> metal;CHECK(canvas->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0,0),D2D1::Point2F(0,h)),colors.Get(),&metal));
+        const float edge=std::max(1.0f,std::round(1.5f*s));
+        canvas->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,w,h),radius,radius),metal.Get());
+        canvas->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(edge,edge,w-edge,h-edge),radius-edge,radius-edge),brush);
+        // One short arc in the draggable corner, centered in the black bezel.
+        const float grip=radius-(edge+rim)*.5f,cx=w-radius,cy=h-radius;
+        const auto at=[&](float degrees){const float angle=degrees*3.14159265f/180;return D2D1::Point2F(cx+grip*std::cos(angle),cy+grip*std::sin(angle));};
+        ComPtr<ID2D1PathGeometry> arc;CHECK(drawing->CreatePathGeometry(&arc));ComPtr<ID2D1GeometrySink> sink;CHECK(arc->Open(&sink));
+        sink->BeginFigure(at(30),D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddArc(D2D1::ArcSegment(at(60),D2D1::SizeF(grip,grip),0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);CHECK(sink->Close());
+        ComPtr<ID2D1StrokeStyle> round;CHECK(drawing->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND),nullptr,0,&round));
+        brush->SetColor(D2D1::ColorF(idle_colors::symbol));canvas->DrawGeometry(arc.Get(),brush,1.5f*s,round.Get());
+        return S_OK;
+    }
+    HRESULT layout(PhoneShell& shell,const wchar_t* diagnostic_path=nullptr,ID3D11Texture2D* idle_readback=nullptr,float zoom=1) {
         const bool diagnostic=diagnostic_path||idle_readback;
         if(pending&&now_seconds()<retry_at&&!diagnostic&&!shell.screen_blank)return S_OK;
         if(diagnostic && shell.has_video)return E_INVALIDARG;
-        RECT r{};GetClientRect(shell.window,&r);UINT w=UINT(r.right),h=UINT(r.bottom);
+        RECT r{};GetClientRect(shell.window,&r);
+        // Only the artwork exporter zooms, to draw a higher display scale.
+        const UINT w=UINT(float(r.right)*zoom),h=UINT(float(r.bottom)*zoom);
         if(!w||!h||IsIconic(shell.window))return S_OK;
         // Bound composition allocations even for programmatically oversized windows.
         if(w>8192||h>8192||uint64_t(w)*h>16777216)return E_INVALIDARG;
         bool changed=w!=width||h!=height;
         if(!shell.chrome_dirty.exchange(false)&&!changed&&!diagnostic)return S_OK;
-        float s=shell.dpi_scale(),rim=shell.fullscreen?0:float(PhoneShell::rim_pixels(s));
+        float s=shell.dpi_scale()*zoom,rim=shell.fullscreen?0:float(PhoneShell::rim_pixels(s));
         float radius=shell.fullscreen?0:PhoneShell::corner_radius(w,h,s);
         video_width=UINT(std::max(1.0f,float(w)-2*rim));video_height=UINT(std::max(1.0f,float(h)-2*rim));
         CHECK(picture->SetOffsetX(rim));CHECK(picture->SetOffsetY(rim));
@@ -116,38 +142,11 @@ struct PhoneCompositor {
         auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
         ComPtr<ID2D1RenderTarget> canvas;CHECK(drawing->CreateDxgiSurfaceRenderTarget(surface.Get(),&properties,&canvas));
-        ComPtr<ID2D1SolidColorBrush> brush;CHECK(canvas->CreateSolidColorBrush(D2D1::ColorF(0x22242a),&brush));
-        const D2D1_GRADIENT_STOP metal_stops[]={
-            {0,D2D1::ColorF(0xb9bec6)},{.24f,D2D1::ColorF(0x727883)},
-            {.52f,D2D1::ColorF(0xa5aab3)},{.78f,D2D1::ColorF(0x5c626d)},
-            {1,D2D1::ColorF(0x969da7)}};
-        ComPtr<ID2D1GradientStopCollection> metal_colors;
-        CHECK(canvas->CreateGradientStopCollection(metal_stops,ARRAYSIZE(metal_stops),&metal_colors));
-        ComPtr<ID2D1LinearGradientBrush> metal;
-        CHECK(canvas->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(0,0),D2D1::Point2F(float(w),float(h))),metal_colors.Get(),&metal));
+        ComPtr<ID2D1SolidColorBrush> brush;CHECK(canvas->CreateSolidColorBrush(D2D1::ColorF(idle_colors::background),&brush));
         HRESULT idle_result=S_OK;
         canvas->BeginDraw();canvas->Clear(D2D1::ColorF(0,0));
-        auto outer=D2D1::RoundedRect(D2D1::RectF(.5f,.5f,float(w)-.5f,float(h)-.5f),radius,radius);
-        // A narrow titanium edge and an inset glass lip add depth outside the
-        // video rectangle. All resize/aspect math uses the same rim inset.
-        canvas->FillRoundedRectangle(outer,shell.fullscreen?static_cast<ID2D1Brush*>(brush.Get()):metal.Get());
-        if(!shell.fullscreen){
-            brush->SetColor(D2D1::ColorF(0xffffff,.38f));canvas->DrawRoundedRectangle(outer,brush.Get(),1.0f);
-            const float lip=2.5f*s;
-            auto glass=D2D1::RoundedRect(D2D1::RectF(lip,lip,float(w)-lip,float(h)-lip),radius-lip,radius-lip);
-            brush->SetColor(D2D1::ColorF(0x050505));canvas->FillRoundedRectangle(glass,brush.Get());
-            brush->SetColor(D2D1::ColorF(0x000000,.75f));canvas->DrawRoundedRectangle(glass,brush.Get(),1.0f);
-        }
-        if(!shell.fullscreen){
-            // Two short curved marks remain inside the draggable bezel.
-            brush->SetColor(D2D1::ColorF(0xe4e8ee,.8f));
-            for(float inset:{1.3f,3.6f})for(int degrees=35;degrees<60;degrees+=5){
-                const float grip=radius-inset*s;
-                float a=degrees*3.14159265f/180,b=(degrees+5)*3.14159265f/180;
-                canvas->DrawLine(D2D1::Point2F(w-radius+grip*std::cos(a),h-radius+grip*std::sin(a)),D2D1::Point2F(w-radius+grip*std::cos(b),h-radius+grip*std::sin(b)),brush.Get(),std::max(1.0f,.9f*s));
-            }
-        }
+        if(shell.fullscreen)canvas->FillRectangle(D2D1::RectF(0,0,float(w),float(h)),brush.Get());
+        else CHECK(draw_frame(canvas.Get(),brush.Get(),float(w),float(h),radius,rim,s));
         if(!shell.has_video){
             brush->SetColor(D2D1::ColorF(idle_colors::background));
             auto screen=D2D1::RoundedRect(D2D1::RectF(rim,rim,float(w)-rim,float(h)-rim),cr,cr);

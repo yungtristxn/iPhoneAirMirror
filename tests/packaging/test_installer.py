@@ -3,6 +3,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
+import shutil
 import struct
 import tempfile
 import unittest
@@ -170,6 +172,84 @@ class InstallerPolicy(unittest.TestCase):
         self.assertIn('Type: filesandordirs; Name: "{app}\\source"', removed)
         for unwanted in ("{localappdata}", "--data-dir", "vc_redist", "RaiseException("):
             self.assertNotIn(unwanted, source)
+
+    def artwork(self):
+        shutil.copytree(ROOT / "assets/installer", self.root / "assets/installer")
+        return self.root / "work/scratch"
+
+    def test_setup_images_are_staged_and_checked(self):
+        scratch = self.artwork()
+        hashes = installer.stage_wizard_images(scratch)
+        names = [name for group in installer.WIZARD_IMAGES.values() for name in group]
+        self.assertEqual(sorted(hashes), sorted(path.name for path in (ROOT / "assets/installer").iterdir()))
+        for name in names:
+            self.assertEqual(hashes[name], installer.sha(ROOT / "assets/installer" / name))
+            self.assertEqual(hashes[name], installer.sha(scratch / "wizard" / name))
+        first, second = (self.root / "assets/installer" / name for name in names[:2])
+        first.write_bytes(second.read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "named width"):
+            installer.stage_wizard_images(scratch)
+        first.write_bytes(b"not an image")
+        with self.assertRaisesRegex(RuntimeError, "named width"):
+            installer.stage_wizard_images(scratch)
+        first.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Missing input"):
+            installer.stage_wizard_images(scratch)
+
+    def test_compiler_configuration_defines_everything_the_template_uses(self):
+        scratch = self.artwork()
+        installer.write(self.root / "scripts/installer/iPhoneAirMirror.iss",
+                        (ROOT / "scripts/installer/iPhoneAirMirror.iss").read_text(encoding="utf-8"))
+        payload = scratch / "payload"
+        installer.write(payload / installer.EXECUTABLE, "fixture")
+        installer.write(payload / "installation-owner.txt", "fixture")
+        installer.stage_wizard_images(scratch)
+        for isolated in (None, self.root / "local/install-test"):
+            script, _ = installer.compiler_files(payload, scratch, self.record, isolated)
+            config = dict(re.findall(r'^#define (\w+) "?(.*?)"?$',
+                                     (scratch / "package-config.iss").read_text(encoding="utf-8"), re.MULTILINE))
+            used = set(re.findall(r"\{#(\w+)\}", script.read_text(encoding="utf-8")))
+            self.assertLessEqual({name for name in used if isolated or not name.startswith("Test")}, config.keys())
+            for key in installer.WIZARD_IMAGES:
+                for name in config[key].split(","):
+                    self.assertTrue((scratch / name).is_file(), name)
+
+    def test_setup_follows_windows_appearance_without_stock_artwork(self):
+        source = (ROOT / "scripts/installer/iPhoneAirMirror.iss").read_text(encoding="utf-8")
+        setup = dict(re.findall(r"^(\w+)=(.*)$", source.split("[Setup]")[1].split("[Messages]")[0], re.MULTILINE))
+        self.assertTrue(setup["WizardStyle"].startswith("modern dynamic"))
+        self.assertEqual(installer.SETUP_ENGINE, "SetupCustomStyle.e32")  # What that style makes ISCC embed.
+        # A missing dark directive would bring Inno's own artwork back in dark mode.
+        for key in ("WizardImageFile", "WizardImageBackColor", "WizardSmallImageFile", "WizardSmallImageBackColor"):
+            self.assertEqual(setup[key], setup[key + "DynamicDark"])
+        self.assertEqual(setup["MinVersion"], "10.0.15063")  # Windows 10 version 1703
+        self.assertIn("\nWinVersionTooLowError=iPhone Air Mirror needs Windows 10 version 1703 or later.\n", source)
+
+    def test_setup_errors_keep_each_cause_and_a_next_step(self):
+        code = (ROOT / "scripts/installer/iPhoneAirMirror.iss").read_text(encoding="utf-8").split("[Code]")[1]
+        for cause in ("The audio decoder could not start: ", "The audio decoder took too long to set up.",
+                      "The audio decoder could not be checked.", "The audio decoder could not be set up (error 0x%.8x).",
+                      "The audio decoder could not be set up: ", "is a link or cannot be opened:",
+                      "Setup cannot read this folder:", "but is not marked as an iPhone Air Mirror installation:",
+                      "This folder belongs to a different installation:",
+                      "Setup could not check whether this folder belongs to iPhone Air Mirror:",
+                      "Run Setup again. On Windows N, install the Media Feature Pack first."):
+            self.assertIn(cause, code)
+        self.assertEqual(code.count("FolderProblem("), 6)  # The function and its five causes.
+        self.assertEqual(code.count("then run Setup again.')"), 5)
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is only needed to regenerate artwork")
+    def test_setup_images_match_the_icon_drawing(self):
+        from PIL import Image
+        module = importlib.util.spec_from_file_location("icon_generator", ROOT / "scripts/Generate-Icon.py")
+        generator = importlib.util.module_from_spec(module)
+        module.loader.exec_module(generator)
+        generated = generator.wizard_images()
+        self.assertEqual(list(generated), [name for group in installer.WIZARD_IMAGES.values() for name in group])
+        for name, image in generated.items():
+            with Image.open(ROOT / "assets/installer" / name) as committed:
+                self.assertEqual((committed.mode, committed.size), (image.mode, image.size), name)
+                self.assertEqual(committed.tobytes(), image.tobytes(), name)
 
 
 if __name__ == "__main__":

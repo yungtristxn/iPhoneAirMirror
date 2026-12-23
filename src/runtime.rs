@@ -315,7 +315,7 @@ impl ReceiverStatus {
     }
     fn native(&self) -> (u32, &str) {
         match self {
-            Self::Ready => (0, "Ready — select iPhone Air Mirror on iPhone"),
+            Self::Ready => (0, "Ready"),
             Self::Connecting(text) => (1, text),
             Self::Streaming => (2, "Mirroring"),
             Self::NoNetwork => (7, "Waiting for a local network"),
@@ -703,24 +703,42 @@ fn append_log_line(log: &mut (File, u64), line: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+fn checked_worker() -> Result<native::Worker> {
+    let mut worker = native::Worker::start()?;
+    ensure!(worker.call(4, &[])? == [1], "worker probe");
+    worker.configure(8)?;
+    worker.configure(4)?;
+    Ok(worker)
+}
 fn identity(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let file = path.display();
     if path.exists() {
-        // Bound the read itself, including a file that grows after inspection.
-        let mut protected = Vec::new();
-        File::open(path)?.take(4097).read_to_end(&mut protected)?;
-        ensure!(protected.len() <= 4096, "identity file size");
-        let data = Zeroizing::new(native::protect(&protected, true)?);
-        ensure!(data.len() == 32, "identity format");
-        Ok(Zeroizing::new(data.as_slice().try_into()?))
+        read_identity(path).with_context(|| {
+            format!("The saved identity can't be read. It may come from another PC or Windows account. Delete {file}, then open the app again.")
+        })
     } else {
-        let mut key = Zeroizing::new([0; 32]);
-        OsRng.fill_bytes(key.as_mut());
-        let protected = native::protect(key.as_ref(), false)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(&protected)?;
-        file.sync_all()?;
-        Ok(key)
+        create_identity(path).with_context(|| {
+            format!("iPhone Air Mirror can't create {file}. Check the folder's permissions and free space, then try again.")
+        })
     }
+}
+fn read_identity(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    // Bound the read itself, including a file that grows after inspection.
+    let mut protected = Vec::new();
+    File::open(path)?.take(4097).read_to_end(&mut protected)?;
+    ensure!(protected.len() <= 4096, "identity file size");
+    let data = Zeroizing::new(native::protect(&protected, true)?);
+    ensure!(data.len() == 32, "identity format");
+    Ok(Zeroizing::new(data.as_slice().try_into()?))
+}
+fn create_identity(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(key.as_mut());
+    let protected = native::protect(key.as_ref(), false)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&protected)?;
+    file.sync_all()?;
+    Ok(key)
 }
 fn discovery_bind_request(bind: IpAddr) -> Result<Option<std::net::Ipv4Addr>> {
     match bind {
@@ -784,12 +802,9 @@ impl ReceiverApp {
             .open(data.join("receiver.log"))?;
         let size = log.seek(SeekFrom::End(0))?;
         let worker_started = Instant::now();
-        let mut key_worker = native::Worker::start().context(
+        let key_worker = checked_worker().context(
             "The audio decoder couldn't start. Move the app to a folder you own, or reinstall it.",
         )?;
-        ensure!(key_worker.call(4, &[])? == [1], "worker probe");
-        key_worker.configure(8)?;
-        key_worker.configure(4)?;
         let worker_preflight_ms = worker_started.elapsed().as_secs_f64() * 1000.0;
         let (vtx, video) = sync_channel(8);
         let (atx, audio) = sync_channel(32);
@@ -948,7 +963,7 @@ impl ReceiverApp {
                             // cleanup call, and stop queued playback immediately.
                             app.flush_audio();
                             self.shared.log(&format!("audio playback failed: {e}"));
-                            self.shared.failure("Sound stopped. Reconnect your iPhone.");
+                            self.shared.failure("Reconnect your iPhone.");
                             self.shared.disconnect.fetch_add(1, Ordering::AcqRel);
                             audio_drain.block();
                             break;
@@ -1055,7 +1070,7 @@ impl ReceiverApp {
                         };
                         if let Err(e) = submitted {
                             self.shared.log(&format!("video playback failed: {e}"));
-                            self.shared.failure("Video stopped. Reconnect your iPhone.");
+                            self.shared.failure("Reconnect your iPhone.");
                             self.shared.disconnect.fetch_add(1, Ordering::AcqRel);
                         } else {
                             got_video = true;
@@ -1608,7 +1623,20 @@ mod tests {
 
         fs::write(&path.0, [0; 4097]).unwrap();
         let error = identity(&path.0).unwrap_err();
-        assert_eq!(error.to_string(), "identity file size");
+        assert_eq!(error.root_cause().to_string(), "identity file size");
+        assert!(
+            error
+                .to_string()
+                .starts_with("The saved identity can't be read.")
+        );
+
+        // A first start has no file to delete; the advice must differ.
+        let error = identity(&path.0.join("missing/identity.dpapi")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("iPhone Air Mirror can't create ")
+        );
     }
     impl Drop for TestLogPath {
         fn drop(&mut self) {

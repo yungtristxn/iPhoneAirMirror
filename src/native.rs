@@ -13,6 +13,7 @@ unsafe extern "C" {
         prefix: *mut u32,
     ) -> i32;
     fn am_show_error(message: *const c_char);
+    fn am_attach_console() -> i32;
     fn am_now() -> f64;
     fn am_wait_socket_readable(socket: usize, timeout_ms: u32) -> i32;
     fn am_hostname(output: *mut c_char, cap: u32) -> i32;
@@ -110,6 +111,10 @@ pub fn show_error(message: &str) {
     if let Ok(s) = CString::new(message) {
         unsafe { am_show_error(s.as_ptr()) }
     }
+}
+/// Lets text options print in the terminal they were typed in. True when attached.
+pub fn attach_console() -> bool {
+    unsafe { am_attach_console() != 0 }
 }
 /// False when another receiver window exists and was brought to the front.
 pub fn single_instance() -> bool {

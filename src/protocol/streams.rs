@@ -121,9 +121,7 @@ impl Streams {
         self.threads.push(thread::spawn(move || {
             if let Err(e) = job(stop.clone(), clock, shared.clone(), epoch) {
                 shared.log(&format!("{name}: {e:#}"));
-                shared.failure(&format!(
-                    "{name} stream stopped. Reconnect mirroring. {e:#}"
-                ));
+                shared.failure("Reconnect your iPhone.");
                 stop.store(true, Ordering::Release);
             }
         }));
@@ -182,7 +180,7 @@ impl Streams {
                 epoch,
             ) {
                 shared.log(&format!("audio: {e:#}"));
-                shared.failure(&format!("Audio stream stopped. Reconnect mirroring. {e:#}"));
+                shared.failure("Reconnect your iPhone.");
                 stop.store(true, Ordering::Release);
             }
         }));

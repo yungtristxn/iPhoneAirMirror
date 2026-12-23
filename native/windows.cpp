@@ -231,7 +231,6 @@ struct App {
         // Only the isolated, hidden artwork exporter may omit endpoint setup.
         // am_open (normal receiver and media tests) always keeps audio required.
         if(!require_audio&&!hidden)return E_INVALIDARG;
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CHECK(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); com = true;
         CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL)); mf = true;
         wake.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -322,7 +321,9 @@ struct App {
     static bool audio_fault(HRESULT hr){return hr==AUDCLNT_E_DEVICE_INVALIDATED||hr==AUDCLNT_E_RESOURCES_INVALIDATED||hr==AUDCLNT_E_SERVICE_NOT_RUNNING;}
     static bool graphics_fault(HRESULT hr){return hr==DXGI_ERROR_DEVICE_REMOVED||hr==DXGI_ERROR_DEVICE_RESET||hr==DXGI_ERROR_DEVICE_HUNG||hr==D2DERR_RECREATE_TARGET;}
     void recovery_status(int kind,const wchar_t* reason,const wchar_t* title=nullptr){if(!external_unavailable)shell.set_status(kind,reason,title);}
-    void audio_unavailable(){recovery_status(5,L"Connect speakers or headphones to continue.",L"No audio output");}
+    void audio_unavailable(){recovery_status(5,L"Connect speakers or headphones.",L"No audio output");}
+    void restarting_audio(){recovery_status(3,L"The audio device changed.",L"Restarting sound");}
+    void restarting_graphics(){recovery_status(3,L"The graphics device changed.",L"Restarting video");}
     void keep_display_awake(){
         // Mirrored video has no local input, so Windows would otherwise dim it.
         const bool wanted=shell.has_video&&!screen_suspended&&!IsIconic(window)&&!shell.quit;
@@ -334,7 +335,7 @@ struct App {
         if(audio_fault(hr)){release_audio();audio_pending=true;audio_retries=0;audio_retry_at=now_seconds();}
         else if(graphics_fault(hr)){release_graphics();graphics_pending=true;graphics_retries=0;graphics_retry_at=now_seconds();}
         else return false;
-        shell.reset_video();shell.disconnect=true;recovery_status(3,audio_fault(hr)?L"The audio device changed.":L"The graphics device changed.");return true;
+        shell.reset_video();shell.disconnect=true;if(audio_fault(hr))restarting_audio();else restarting_graphics();return true;
     }
     void service_recovery(bool synthetic_failure=false){
         // Notifications are coalesced; only the owning thread queries the render/default route.
@@ -344,12 +345,12 @@ struct App {
         if(audio_pending&&audio_retries<3&&now>=audio_retry_at){
             ++audio_retries;HRESULT hr=synthetic_failure?E_FAIL:init_audio();
             if(SUCCEEDED(hr)){audio_pending=false;++audio_recoveries;recovered=true;}
-            else {release_audio();audio_retry_at=now+.25*audio_retries;if(audio_retries==3)audio_unavailable();else recovery_status(3,L"The audio device changed.");}
+            else {release_audio();audio_retry_at=now+.25*audio_retries;if(audio_retries==3)audio_unavailable();else restarting_audio();}
         }
         if(graphics_pending&&graphics_retries<3&&now>=graphics_retry_at){
             ++graphics_retries;HRESULT hr=synthetic_failure?E_FAIL:init_graphics();
             if(SUCCEEDED(hr)){graphics_pending=false;++graphics_recoveries;recovered=true;}
-            else {release_graphics();graphics_retry_at=now+.25*graphics_retries;if(graphics_retries==3)recovery_status(5,L"The graphics device is unavailable.");else recovery_status(3,L"The graphics device changed.");}
+            else {release_graphics();graphics_retry_at=now+.25*graphics_retries;if(graphics_retries==3)recovery_status(5,L"The graphics device is unavailable.");else restarting_graphics();}
         }
         if(recovered&&!audio_pending&&!graphics_pending)recovery_status(6,L"");
     }
@@ -778,6 +779,12 @@ int am_lan_ipv4(const uint8_t* requested,uint8_t* address, uint32_t* index, uint
     error_hr(requested?"Requested address is not on an active Wi-Fi or Ethernet LAN with a local IPv4 address and gateway":"No active Wi-Fi or Ethernet LAN with a local IPv4 address and gateway. Connect this PC and iPhone to the same router",E_FAIL);return 0;
 }
 void am_show_error(const char* message) { auto s=wide(message);MessageBoxW(nullptr,s.c_str(),L"iPhone Air Mirror",MB_OK|MB_ICONERROR); }
+int am_attach_console(){
+    // The app has no console of its own. Redirected output is left alone.
+    if(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE))!=FILE_TYPE_UNKNOWN||!AttachConsole(ATTACH_PARENT_PROCESS))return 0;
+    const HANDLE screen=CreateFileW(L"CONOUT$",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
+    return screen!=INVALID_HANDLE_VALUE&&SetStdHandle(STD_OUTPUT_HANDLE,screen);
+}
 double am_now() { return now_seconds(); }
 int am_hostname(char* output,unsigned cap){
     wchar_t name[256];DWORD length=ARRAYSIZE(name);

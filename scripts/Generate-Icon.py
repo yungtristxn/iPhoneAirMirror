@@ -2,6 +2,8 @@
 
 The SVG is the 256px master. Each ICO frame is drawn separately: 16-32px
 frames use a slightly larger mark, pixel-aligned edges and stronger strokes.
+Setup's wizard images place the same drawing on a transparent canvas, one file
+per display scale (100, 125, 150 and 200%), so light and dark mode share them.
 The selected concept remains untouched in local/release-branding/icon-option-1.png.
 """
 
@@ -15,6 +17,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+# Inno 6.7.3 image areas at those scales with WizardSizePercent=100.
+WIZARD_LARGE = ((164, 314), (219, 419), (273, 523), (350, 670))
+WIZARD_SMALL = ((58, 58), (77, 77), (97, 97), (124, 124))
 TILE = (13, 14, 238, 236)
 TILE_RADIUS = 55
 BACK = (89.5, 70.5, 206.5, 155.5)
@@ -74,8 +79,8 @@ def svg_master():
 
 
 def render(size):
-    if size not in SIZES:
-        raise ValueError("Use one of the native ICO frame sizes")
+    if size < SIZES[0]:
+        raise ValueError("The smallest supported icon is 16 pixels")
     samples = 8 if size <= 64 else 4
     pixels = size * samples
     scale = pixels / 256
@@ -128,6 +133,18 @@ def render(size):
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
+def wizard_images():
+    """Setup's images by file name; the numbers are the pixel widths."""
+    images = {}
+    for kind, areas, share in (("large", WIZARD_LARGE, 0.585), ("small", WIZARD_SMALL, 0.72)):
+        for width, height in areas:
+            icon = render(round(width * share))
+            canvas = Image.new("RGBA", (width, height))
+            canvas.paste(icon, ((width - icon.width) // 2, (height - icon.height) // 2))
+            images[f"{kind}-{width}.png"] = canvas
+    return images
+
+
 def ico_bytes(images):
     payloads = []
     for image in images:
@@ -169,9 +186,13 @@ def main():
     (assets / "app-icon.svg").write_text(svg_master(), encoding="utf-8", newline="\n")
     images[-1].save(assets / "app-icon.png", format="PNG", compress_level=9)
     (assets / "app-icon.ico").write_bytes(ico_bytes(images))
+    (assets / "installer").mkdir(exist_ok=True)
+    wizard = wizard_images()
+    for name, image in wizard.items():
+        image.save(assets / "installer" / name, format="PNG", compress_level=9)
     if args.contact_sheet:
         contact_sheet(images, args.contact_sheet.resolve())
-    for name in ("app-icon.svg", "app-icon.png", "app-icon.ico"):
+    for name in ("app-icon.svg", "app-icon.png", "app-icon.ico", *(f"installer/{name}" for name in wizard)):
         data = (assets / name).read_bytes()
         print(f"{name}: {len(data)} bytes; SHA-256 {hashlib.sha256(data).hexdigest()}")
     print(f"Generated {len(SIZES)} individually rendered native icon sizes: {SIZES}")

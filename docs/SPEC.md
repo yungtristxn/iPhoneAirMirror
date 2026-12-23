@@ -53,6 +53,8 @@ Confirmed 2026-10-21: the user wants their own minimal, efficient Windows AirPla
   flyout with stationary buttons, click mute,
   default size, fullscreen and close. PC-local playback volume, keyboard access,
   disconnect and a minimal ready/connecting state; no title bar or fake notch.
+  Controls, tooltips and menu follow the Windows light/dark app theme; the phone,
+  its waiting screens and status card stay dark.
   A side chevron hides the controls; hovering the collapsed edge reveals the
   expand chevron. Keyboard access remains available when collapsed.
 - Embedded multi-size application icon, including DPI-appropriate native window icons.

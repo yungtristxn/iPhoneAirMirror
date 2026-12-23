@@ -576,7 +576,7 @@ pub fn serve(socket: TcpStream, shared: Arc<Shared>, generation: u64) -> Result<
                     let cutoff = match cutoff {
                         Ok(cutoff) => cutoff,
                         Err(error) => {
-                            shared.failure("Audio flush lacked a valid RTP-Info boundary. Reconnect mirroring to resume sound.");
+                            shared.failure("Reconnect your iPhone.");
                             return Err(error);
                         }
                     };

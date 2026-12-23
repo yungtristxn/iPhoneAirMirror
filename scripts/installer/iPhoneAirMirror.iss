@@ -39,7 +39,18 @@ VersionInfoProductName=iPhone Air Mirror
 VersionInfoProductTextVersion={#AppVersion}
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+; Follows the Windows light/dark setting. The images are transparent, so both
+; appearances use the same files; the compiler stores them once.
+WizardStyle=modern dynamic hidebevels
+WizardSizePercent=100
+WizardImageFile={#WizardLargeImages}
+WizardImageFileDynamicDark={#WizardLargeImages}
+WizardImageBackColor=none
+WizardImageBackColorDynamicDark=none
+WizardSmallImageFile={#WizardSmallImages}
+WizardSmallImageFileDynamicDark={#WizardSmallImages}
+WizardSmallImageBackColor=none
+WizardSmallImageBackColorDynamicDark=none
 #if TestOnly
 CreateUninstallRegKey=no
 UsePreviousAppDir=no
@@ -47,6 +58,32 @@ UsePreviousGroup=no
 #else
 AppMutex=iPhoneAirMirror.App
 #endif
+
+; Only stock texts that are filler, or wrong for one app with one running copy.
+[Messages]
+SetupWindowTitle=iPhone Air Mirror Setup
+WinVersionTooLowError=iPhone Air Mirror needs Windows 10 version 1703 or later.
+OnlyOnTheseArchitectures=iPhone Air Mirror needs 64-bit Windows on an Intel or AMD processor.
+SetupAppRunningError=%1 is open.%n%nClose it, then click OK to continue.
+UninstallAppRunningError=%1 is open.%n%nClose it, then click OK to continue.
+ExitSetupMessage=Setup is not finished. Exit anyway?
+WizardSelectTasks=Install iPhone Air Mirror
+SelectTasksDesc=Version {#AppVersion}
+SelectTasksLabel2=
+WizardPreparing=Installing iPhone Air Mirror
+PreparingDesc=Version {#AppVersion}
+CannotContinue=
+WizardInstalling=Installing iPhone Air Mirror
+InstallingLabel=Version {#AppVersion}
+FinishedHeadingLabel=iPhone Air Mirror is installed
+FinishedLabel=
+FinishedLabelNoIcons=
+ClickFinish=
+ConfirmUninstall=Uninstall %1?%n%nYour settings are kept.
+WizardUninstalling=Uninstalling iPhone Air Mirror
+UninstallStatusLabel=Version {#AppVersion}
+StatusUninstalling=Removing files...
+UninstalledAll=%1 was uninstalled.
 
 #if !TestOnly
 [Tasks]
@@ -85,6 +122,9 @@ type
   TProcessInfo32 = record
     Process, Thread, ProcessId, ThreadId: LongWord;
   end;
+
+const
+  TryAgain = #13#10#13#10'Run Setup again. On Windows N, install the Media Feature Pack first.';
 
 var
   WorkerPrepared: Boolean;
@@ -134,6 +174,12 @@ begin
   end;
 end;
 
+function FolderProblem(const Cause, NextStep: String): String;
+begin
+  Result := Cause + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
+    'Nothing was changed. ' + NextStep;
+end;
+
 function TestBoundaryValid: Boolean;
 begin
 #if TestOnly
@@ -172,32 +218,34 @@ begin
   try
     try
       if CreateWorkerProcess(Filename, CommandLine, 0, 0, 0, $08000000, 0,
-                             ExtractFileDir(Filename), Startup, ProcessInfo) = 0 then
-        Result := 'Could not prepare the audio decoder: ' + SysErrorMessage(DLLGetLastError)
-      else begin
+                             ExtractFileDir(Filename), Startup, ProcessInfo) = 0 then begin
+        Result := 'The audio decoder could not start: ' + SysErrorMessage(DLLGetLastError) + '.';
+        { Some Windows messages leave the program's name to be filled in. }
+        StringChangeEx(Result, '%1', ExtractFileName(Filename), True);
+      end else begin
         CloseWorkerHandle(ProcessInfo.Thread);
         try
           WaitResult := WaitForWorker(ProcessInfo.Process, 15000);
           if WaitResult <> 0 then begin
             StopWorker(ProcessInfo.Process, 1460);
             WaitForWorker(ProcessInfo.Process, 5000);
-            Result := 'Preparing the audio decoder took too long';
+            Result := 'The audio decoder took too long to set up.';
           end else if WorkerExitCode(ProcessInfo.Process, ResultCode) = 0 then
-            Result := 'Could not check the audio decoder'
+            Result := 'The audio decoder could not be checked.'
           else if ResultCode <> 0 then
-            Result := Format('Preparing the audio decoder failed (0x%.8x)', [ResultCode]);
+            Result := Format('The audio decoder could not be set up (error 0x%.8x).', [ResultCode]);
         finally
           CloseWorkerHandle(ProcessInfo.Process);
         end;
       end;
     except
-      Result := 'Could not prepare the audio decoder: ' + GetExceptionMessage;
+      Result := 'The audio decoder could not be set up: ' + GetExceptionMessage;
     end;
   finally
     SetErrorMode(PreviousErrorMode);
   end;
   if Result <> '' then
-    Result := Result + '. Windows N needs Microsoft''s Media Feature Pack. Install it, then run setup again.';
+    Result := Result + TryAgain;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -208,13 +256,14 @@ var
 begin
   Result := '';
   WorkerPrepared := False;
-  WorkerFailure := 'The audio decoder was not prepared.';
+  WorkerFailure := 'The audio decoder was not set up.' + TryAgain;
   if not TestBoundaryValid then begin
-    Result := 'The test installer is restricted to its compiled workspace app/data paths. Directory overrides, inaccessible ancestors and directory links are refused.';
+    Result := 'This test installer only uses its own test folders, never another folder, a folder link or a folder it cannot open.';
     Exit;
   end;
   if not SafeAncestors(ExpandConstant('{app}')) then begin
-    Result := 'The installation path contains an inaccessible directory or directory link. No existing files were changed.';
+    Result := FolderProblem('Setup cannot use this folder because it, or a folder above it, is a link or cannot be opened:',
+      'Fix the folder, then run Setup again.');
     Exit;
   end;
   Marker := ExpandConstant('{app}\installation-owner.txt');
@@ -222,7 +271,8 @@ begin
   if Attributes = $FFFFFFFF then begin
     ErrorCode := DLLGetLastError;
     if (ErrorCode <> 2) and (ErrorCode <> 3) then begin
-      Result := 'The destination cannot be inspected safely. No existing files were changed.';
+      Result := FolderProblem('Setup cannot read this folder:',
+        'Check its permissions, then run Setup again.');
       Exit;
     end;
   end else begin
@@ -230,11 +280,14 @@ begin
       to enumerate. A denied directory listing must never mean "empty". }
     try
       if not FileExists(Marker) then
-        Result := 'The destination already exists without the iPhone Air Mirror ownership marker. Use a fresh installation location; no existing files were changed.'
+        Result := FolderProblem('This folder already exists, but is not marked as an iPhone Air Mirror installation:',
+          'Move or rename the folder, then run Setup again.')
       else if CompareText(GetSHA256OfFile(Marker), '{#OwnerMarkerSha256}') <> 0 then
-        Result := 'The destination ownership marker does not match iPhone Air Mirror. No existing files were changed.';
+        Result := FolderProblem('This folder belongs to a different installation:',
+          'Move or rename the folder, then run Setup again.');
     except
-      Result := 'The existing installation ownership marker could not be verified. No existing files were changed.';
+      Result := FolderProblem('Setup could not check whether this folder belongs to iPhone Air Mirror:',
+        'Check its permissions, then run Setup again.');
     end;
     if Result <> '' then Exit;
   end;
@@ -245,7 +298,7 @@ begin
     ExtractTemporaryFile('iPhoneAirMirror-preflight.exe');
     Result := ProvisionExecutable(ExpandConstant('{tmp}\iPhoneAirMirror-preflight.exe'));
   except
-    Result := 'The audio decoder could not be checked: ' + GetExceptionMessage;
+    Result := 'The audio decoder could not be checked: ' + GetExceptionMessage + TryAgain;
   end;
 end;
 
@@ -253,7 +306,8 @@ function InitializeUninstall: Boolean;
 begin
   Result := TestBoundaryValid and SafeAncestors(ExpandConstant('{app}'));
   if not Result then
-    SuppressibleMsgBox('The installation path no longer matches its safe location. Uninstall was cancelled without deleting files.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('The installation folder, or a folder above it, is now a link or cannot be opened:' + #13#10 +
+      ExpandConstant('{app}') + #13#10#13#10 + 'Nothing was removed. Fix the folder, then uninstall again.', mbError, MB_OK, IDOK);
 end;
 
 procedure ProvisionWorker;
@@ -265,12 +319,11 @@ begin
     WorkerPrepared := WorkerFailure = '';
   except
     WorkerPrepared := False;
-    WorkerFailure := 'Preparing the audio decoder failed: ' + GetExceptionMessage;
+    WorkerFailure := 'The audio decoder could not be set up: ' + GetExceptionMessage + TryAgain;
   end;
   if not WorkerPrepared then begin
     Log(WorkerFailure);
-    SuppressibleMsgBox(WorkerFailure + #13#10 +
-      'The app is not ready. Run setup again.',
+    SuppressibleMsgBox('iPhone Air Mirror is not ready.' + #13#10#13#10 + WorkerFailure,
       mbError, MB_OK, IDOK);
   end;
 end;
@@ -285,13 +338,47 @@ begin
   if WorkerPrepared then Result := 0 else Result := 20;
 end;
 
+procedure InitializeWizard;
+begin
+  { The label above the checkbox is empty, so the list takes its place. Lists
+    draw their boxes 4 pixels in; the offset lines them up with the text. }
+  WizardForm.SelectTasksLabel.Visible := False;
+  WizardForm.TasksList.Top := WizardForm.SelectTasksLabel.Top;
+  WizardForm.TasksList.Left := WizardForm.SelectTasksLabel.Left - 4;
+end;
+
+{ The heading and "open" checkbox sit beside the icon instead of above it. }
+procedure CentreFinishedPage;
+var
+  Gap: Integer;
+begin
+  Gap := ScaleY(12);
+  WizardForm.FinishedLabel.Visible := False;
+  { Inno ends this caption with a line break. }
+  WizardForm.FinishedHeadingLabel.Caption := SetupMessage(msgFinishedHeadingLabel);
+  WizardForm.AdjustLabelHeight(WizardForm.FinishedHeadingLabel);
+  WizardForm.FinishedHeadingLabel.Top := (WizardForm.FinishedPage.Height -
+    WizardForm.FinishedHeadingLabel.Height - Gap - ScaleY(20)) div 2;
+  WizardForm.RunList.Left := WizardForm.FinishedHeadingLabel.Left - 4;
+  WizardForm.RunList.Top := WizardForm.FinishedHeadingLabel.Top +
+    WizardForm.FinishedHeadingLabel.Height + Gap;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and not WorkerPrepared then begin
-    WizardForm.FinishedHeadingLabel.Caption := 'iPhone Air Mirror needs repair';
-    WizardForm.FinishedLabel.Caption := WorkerFailure + #13#10#13#10 +
-      'The app is not ready. Run setup again.';
-    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+  if (CurPageID = wpPreparing) and WizardForm.PreparingErrorBitmapImage.Visible
+     and not WizardForm.NextButton.Enabled then
+    WizardForm.PageNameLabel.Caption := 'iPhone Air Mirror was not installed';
+  if CurPageID = wpFinished then begin
+    WizardForm.NextButton.Left := WizardForm.CancelButton.Left;
+    if not WorkerPrepared then begin
+      WizardForm.FinishedHeadingLabel.Caption := 'iPhone Air Mirror is not ready';
+      WizardForm.FinishedLabel.Caption := WorkerFailure;
+      WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    end else if WizardForm.RunList.Visible then
+      CentreFinishedPage;
   end;
 end;
 

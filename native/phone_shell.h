@@ -14,6 +14,7 @@ struct ShellPreferences {
     int left=0,top=0,right=0,bottom=0;
 };
 class PaletteSurface;
+class StatusPainter;
 class PhoneAccessibility;
 struct AccessibilityRequest;
 
@@ -43,6 +44,7 @@ public:
     void set_status(int kind,const std::wstring& message,const wchar_t* title=nullptr);
     std::wstring status_message() const;
     std::wstring status_title() const;
+    std::wstring status_hint() const;
     // The independent software status card exclusively owns failure/recovery
     // text. Idle chrome underneath must not duplicate it or expose its icon.
     bool idle_artwork_visible() const {return !screen_blank.load()&&!has_video.load()&&status.load()<3;}
@@ -60,7 +62,7 @@ private:
     HANDLE wake_=nullptr;
     std::thread thread_;
     bool hidden_=false, popup_=false, tracking_=false, dragging_slider_=false, user_sized_=false,hover_pending_=false,hide_volume_pending_=false;
-    bool controls_collapsed_=false,dock_right_=true,topmost_=false;
+    bool controls_collapsed_=false,dock_right_=true,topmost_=false,dark_=false,focused_=true;
     ULONGLONG hide_volume_deadline_=0;
     int hot_=-1, pressed_=-1, keyboard_focus_=-1, rail_x_=0, flyout_x_=0, palette_width_=control_layout::rail_width,arrow_x_=84;
     int wheel_delta_=0;
@@ -75,8 +77,11 @@ private:
     std::unique_ptr<ControlPainter> painter_;
     std::unique_ptr<PaletteSurface> palette_surface_;
     std::unique_ptr<PaletteSurface> status_surface_;
+    std::unique_ptr<StatusPainter> status_painter_;
+    const wchar_t* tooltip_text_[5]{};
     std::wstring painted_status_,painted_title_;
     int painted_status_kind_=-1;
+    float painted_status_scale_=0;
     std::unique_ptr<PhoneAccessibility> accessibility_;
     mutable std::mutex status_mutex_;
     std::wstring status_reason_,status_title_;
@@ -87,6 +92,7 @@ private:
     HRESULT test_on_ui_thread(const wchar_t* directory);
     void shape_window();
     void update_icons();
+    HRESULT apply_theme();
     void place_palette();
     HRESULT paint_status_panel(const wchar_t* diagnostic_path=nullptr);
     bool dismiss_error();
@@ -107,6 +113,7 @@ private:
     void update_volume_timer(bool in_zone);
     void toggle_controls();
     void update_tooltips();
+    bool place_tooltip(int button) const;
     int button_at(POINT point) const;
     void signal();
     void menu(POINT screen);

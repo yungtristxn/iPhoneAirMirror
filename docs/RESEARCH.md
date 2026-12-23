@@ -137,10 +137,10 @@ skipped during video, suspension and error display. It has no animation timer.
 Implementation/source checks do not establish physical screen-reader behavior,
 device-loss recovery, sustained performance or end-to-end latency.
 
-The installer/API floor is Windows 10 1703 (build 15063): the native shell directly
-imports [SetProcessDpiAwarenessContext](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext).
-This version gate prevents loader failure on earlier Windows 10 builds; it is
-not physical validation across every Windows version admitted by the installer.
+The installer floor is Windows 10 1703 (build 15063), the first version that knows
+the [PerMonitorV2](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests)
+scaling declared in `native/app.manifest`. This gate is not physical validation
+across every Windows version admitted by the installer.
 
 The per-user installer uses Inno Setup 6.7.3 (its 6.7.2/6.7.3 changes leave the
 Setup engine and script callbacks alone). Its file callbacks catch script

@@ -8,6 +8,33 @@ mod runtime;
 mod settings;
 use anyhow::{Context, Result, bail};
 use std::{net::IpAddr, path::PathBuf};
+const HELP: &str = "\
+iPhone Air Mirror
+
+Options
+  --mute              start muted
+  --resolution N      1080, 1440 or 2160 (default: highest this PC supports)
+  --fps N             30 or 60 (default: 60)
+  --latency-ms N      60 to 250 (default: 80)
+  --display-width N   even picture width to request, in pixels
+  --bind IP           local IPv4 address (default: 0.0.0.0)
+  --port N            control port (default: 7000)
+  --data-dir PATH     folder for settings, identity and log
+
+Testing
+  --ui-preview        show a test video, no network
+  --ui-test           silent UI and GPU tests
+  --self-test         all media tests, plays a test tone
+  --ui-test-dir PATH  save UI images during a test
+  --ui-artwork PATH   save UI images only
+  --no-discovery      do not announce this PC on the network
+  --seconds N         stop after N seconds
+  --hidden            hide the window
+  --provision-worker  let the audio decoder run from this EXE, then exit
+
+Keys
+  M mute, Up/Down volume, F11 fullscreen, 0 default size, T keep on top,
+  C hide controls, D disconnect, Esc leave fullscreen or disconnect, Alt+F4 close";
 fn main() {
     if let Err(e) = run() {
         eprintln!("iPhone Air Mirror: {e:#}");
@@ -55,15 +82,16 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|s| s == "--help") {
+        if native::attach_console() {
+            println!();
+        }
         if cfg!(feature = "decoder-lab") {
             println!(
                 "iPhone Air Mirror decoder experiment\n  --provision-worker\n  --decoder-experiment --experiment-out <new directory under local/> --experiment-sessions <1..50>\nDecode-only synthetic tests; this build does not advertise or receive mirroring."
             );
             return Ok(());
         }
-        println!(
-            "iPhone Air Mirror\n  --provision-worker provision restricted worker access for this EXE, then exit\n  --ui-test           silent native UI and GPU tests\n  --ui-artwork PATH   export generated UI only; no audio endpoint or receiver\n  --self-test         full media tests, including an audible test tone\n  --ui-test-dir PATH  with --ui-test or --self-test, render idle/control artwork diagnostics\n  --ui-preview        synthetic video preview; no discovery or network\n  --no-discovery      run without DNS-SD (local integration tests)\n  --fps N            request 30 or 60 fps (default: 60)\n  --latency-ms N     advertised output latency, 60..250 ms (default: 80)\n  --resolution N     request 1080, 1440 or 2160 lines (default: highest native support)\n  --display-width N  display width hint override, even pixels\n  --bind IP           bind a specific local IPv4 address (default: 0.0.0.0)\n  --port PORT         control port (default: 7000)\n  --seconds N         stop after N seconds (validation)\n  --data-dir PATH     receiver data (default: a \"local\" folder beside the EXE if present, otherwise LOCALAPPDATA/iPhone Air Mirror)\n  --mute              start receiver muted (M or speaker toggles sound)\n  --hidden            hide window during automated validation\n\nWindow: drag to move; bottom-right resize; 0 default size; C hide/show controls; M mute; Up/Down volume; T keep on top; F11 fullscreen; D disconnect; Escape leaves fullscreen/disconnects; close exits."
-        );
+        println!("{HELP}");
         return Ok(());
     }
     // Decode-only builds remain incapable of opening a receiver.
@@ -71,7 +99,7 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "--ui-artwork") {
         anyhow::ensure!(
             args.len() == 2,
-            "--ui-artwork requires exactly one output directory"
+            "--ui-artwork needs one folder and no other option."
         );
         let directory = PathBuf::from(&args[1]);
         std::fs::create_dir_all(&directory)?;
@@ -101,65 +129,47 @@ fn run() -> Result<()> {
         match args[i].as_str() {
             "--bind" => {
                 i += 1;
-                bind = args.get(i).context("--bind requires IP")?.parse()?;
+                bind = option(&args, i, "--bind needs a local IPv4 address.")?;
             }
             "--fps" => {
                 i += 1;
-                fps = args
-                    .get(i)
-                    .context("--fps requires 30 or 60")?
-                    .parse::<u32>()?;
-                anyhow::ensure!(matches!(fps, 30 | 60), "fps must be 30 or 60");
+                fps = option(&args, i, "--fps needs 30 or 60.")?;
+                anyhow::ensure!(matches!(fps, 30 | 60), "--fps needs 30 or 60.");
             }
             "--latency-ms" => {
                 i += 1;
-                playout_ms = args
-                    .get(i)
-                    .context("--latency-ms requires 60..250")?
-                    .parse::<u32>()?;
-                protocol::clock::Clock::new(playout_ms)?;
+                let message = "--latency-ms needs a number from 60 to 250.";
+                playout_ms = option(&args, i, message)?;
+                anyhow::ensure!(protocol::clock::Clock::new(playout_ms).is_ok(), message);
             }
             "--resolution" => {
                 i += 1;
-                let requested = args
-                    .get(i)
-                    .context("--resolution requires 1080, 1440 or 2160")?
-                    .parse::<u32>()?;
-                anyhow::ensure!(
-                    matches!(requested, 1080 | 1440 | 2160),
-                    "resolution must be 1080, 1440 or 2160"
-                );
+                let message = "--resolution needs 1080, 1440 or 2160.";
+                let requested = option(&args, i, message)?;
+                anyhow::ensure!(matches!(requested, 1080 | 1440 | 2160), message);
                 resolution = Some(requested);
             }
             "--display-width" => {
                 i += 1;
-                let requested = args
-                    .get(i)
-                    .context("--display-width requires an even pixel width")?
-                    .parse::<u32>()?;
+                let message = "--display-width needs an even number from 48 to 3840.";
+                let requested: u32 = option(&args, i, message)?;
                 anyhow::ensure!(
                     (48..=3840).contains(&requested) && requested.is_multiple_of(2),
-                    "display width must be even and between 48 and 3840 pixels"
+                    message
                 );
                 display_width = Some(requested);
             }
             "--port" => {
                 i += 1;
-                port = args.get(i).context("--port requires number")?.parse()?;
+                port = option(&args, i, "--port needs a number from 0 to 65535.")?;
             }
             "--seconds" => {
                 i += 1;
-                seconds = Some(
-                    args.get(i)
-                        .context("--seconds requires number")?
-                        .parse::<u64>()?,
-                );
+                seconds = Some(option::<u64>(&args, i, "--seconds needs a number.")?);
             }
             "--data-dir" => {
                 i += 1;
-                explicit_data = Some(PathBuf::from(
-                    args.get(i).context("--data-dir requires path")?,
-                ));
+                explicit_data = Some(option(&args, i, "--data-dir needs a folder.")?);
             }
             "--no-discovery" => advertise = false,
             "--hidden" => hidden = true,
@@ -172,20 +182,28 @@ fn run() -> Result<()> {
             "--ui-preview" => preview = true,
             "--ui-test-dir" => {
                 i += 1;
-                ui_test_dir = Some(PathBuf::from(
-                    args.get(i).context("--ui-test-dir requires a path")?,
-                ));
+                ui_test_dir = Some(option::<PathBuf>(
+                    &args,
+                    i,
+                    "--ui-test-dir needs a folder.",
+                )?);
             }
-            _ => bail!("unknown option {} (use --help)", args[i]),
+            _ => bail!(
+                "Unknown option: {}\n\nUse --help to see all options.",
+                args[i]
+            ),
         }
         i += 1;
     }
     anyhow::ensure!(
         ui_test_dir.is_none() || probe,
-        "--ui-test-dir requires --ui-test or --self-test"
+        "--ui-test-dir needs --ui-test or --self-test."
     );
-    anyhow::ensure!(!(preview && probe), "choose --self-test or --ui-preview");
-    anyhow::ensure!(bind.is_ipv4(), "--bind requires a local IPv4 address");
+    anyhow::ensure!(
+        !(preview && probe),
+        "Use either --ui-preview or a test option, not both."
+    );
+    anyhow::ensure!(bind.is_ipv4(), "--bind needs a local IPv4 address.");
     let receiving = !probe && !preview;
     // Validation runs are hidden or local and may overlap a normal receiver.
     if receiving && !hidden && advertise && !native::single_instance() {
@@ -206,7 +224,7 @@ fn run() -> Result<()> {
     )?;
     let native_ms = startup.elapsed().as_secs_f64() * 1000.0;
     if preview {
-        app.title("iPhone Air Mirror — synthetic UI preview (no network)");
+        app.title("iPhone Air Mirror (preview)");
         app.video_probe()?;
         let deadline = native::now() + seconds.unwrap_or(600) as f64;
         while native::now() < deadline {
@@ -261,9 +279,18 @@ fn run() -> Result<()> {
     .with_fps(fps)?;
     let width = match display_width {
         Some(width) => width,
-        None => settings::load_display_aspect(&data.join("display-aspect.txt"))?
-            .unwrap_or(settings::DisplayAspect::IPHONE)
-            .width_for(profile.height)?,
+        None => {
+            let path = data.join("display-aspect.txt");
+            settings::load_display_aspect(&path)
+                .with_context(|| {
+                    format!(
+                        "The picture shape in {} isn't valid. Delete that file, then open the app again.",
+                        path.display()
+                    )
+                })?
+                .unwrap_or(settings::DisplayAspect::IPHONE)
+                .width_for(profile.height)?
+        }
     };
     profile = profile.with_display_width(width)?;
     // A copied or extracted executable lacks the codec worker's read/execute
@@ -289,13 +316,21 @@ fn run() -> Result<()> {
         "iPhone Air Mirror ready. Select it in iPhone Control Center > Screen Mirroring.\nLog: {}",
         data.join("receiver.log").display()
     );
-    let result = receiver.run(&app, seconds);
+    let result = receiver
+        .run(&app, seconds)
+        .context("iPhone Air Mirror stopped unexpectedly. Open it again.");
     if !hidden && let Err(error) = settings::save_window(&window_state, &app.preferences()) {
         receiver
             .shared
             .log(&format!("window state not saved: {error}"));
     }
     result
+}
+/// The same sentence covers a missing and an invalid value.
+fn option<T: std::str::FromStr>(args: &[String], index: usize, message: &'static str) -> Result<T> {
+    args.get(index)
+        .and_then(|value| value.parse().ok())
+        .context(message)
 }
 /// Portable copies carry a `local` folder. Everything else uses the profile, so
 /// shortcuts and taskbar pins share one identity.
@@ -317,7 +352,7 @@ fn data_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {
     .join("iPhone Air Mirror");
     anyhow::ensure!(
         writable_directory(&path),
-        "iPhone Air Mirror can't write to {}.",
+        "iPhone Air Mirror can't write to {}. Check the folder's permissions and free space, then try again.",
         path.display()
     );
     Ok(path)

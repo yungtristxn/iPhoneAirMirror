@@ -66,7 +66,8 @@ use canaries and failure/reconfiguration contracts. Decoder-comparison commands
 are in DECODER_EXPERIMENT.md.
 
 `--ui-test` runs synthetic GPU/UI and isolated AAC without submitting audio.
-`--ui-test-dir` renders generated idle/control artwork, never phone pixels.
+`--ui-test-dir` renders generated idle/control artwork, never phone pixels; controls
+also come in the dark theme as `dark-*.png`.
 `--self-test` / `Test-Media.ps1 -Audio` are audible and need a new explicit request.
 
 ## Artwork without an audio endpoint
@@ -78,6 +79,8 @@ still require audio. The exporter asserts no audio client, endpoint enumerator,
 playback or submitted samples exist. Sender pixels cannot enter this scene.
 It rejects extra receiver flags and remains disabled in decoder-lab builds.
 This verifies UI/control artwork only, not media decode, playback or phone use.
+Tooltips, the menu, message boxes and window clipping only exist on a real desktop.
+`python scripts/Generate-Screenshots.py <directory>` rebuilds the README images from it.
 
 ## Evidence boundaries
 

@@ -1,6 +1,31 @@
 # Current state
 
-Updated: 2026-12-22. Version 1.0.0. Release branch: main.
+Updated: 2026-12-23. Version 1.1.0. Release branch: main.
+
+## 1.1.0
+
+A visual polish release the user asked for. No protocol or media change.
+
+- Controls, tooltips and right-click menu follow the Windows light/dark app theme;
+  tighter grid, one-row volume flyout, level-dependent speaker icon, press feedback.
+- Waiting screens, status card and phone frame redrawn; shorter texts throughout.
+  Failure causes go to the log, the card says what to do.
+- Setup follows light/dark, uses the app icon and has no filler text. Its safety
+  checks, their order and the exit codes are unchanged.
+- `native/app.manifest` replaces the runtime DPI call. `--help` prints in a terminal.
+
+## Evidence for 1.1.0
+
+Silent checks pass: 146 Rust tests, formatting, Clippy, 20 packaging tests, native
+UI/GPU, AAC, FFmpeg boundary, control, lifecycle, three video profiles and worker
+deployment. Seen live on this PC, muted and without discovery: dark theme at 100%.
+The light theme and 125/200% were only rendered. Separate code, visual, installer
+and pre-release reviews; confirmed findings fixed.
+
+**1.1.0 has not been used with an iPhone yet.** Also not checked: a live theme
+switch in the running app, a screen reader, production shortcuts and Apps entry.
+
+Next: mirror an iPhone with sound for 30 minutes on 1.1.0 and record the result.
 
 ## 1.0.0
 
@@ -29,11 +54,11 @@ Installer: refusal, install, upgrade (also with the beta or 1.0 open), uninstall
 user files kept. An independent review found seven defects; all are fixed.
 Logs and renders: local/v1/, local/installer-test-*/.
 
-**1.0.0 itself has not been used with an iPhone yet.** The physical results in
+**1.0.0 was released without its own iPhone check.** The physical results in
 VALIDATION.md belong to earlier builds, most recently the beta. Not exercised:
 network change and sleep on real hardware, production shortcuts and Apps entry.
 
-Published 2026-12-22 from commit d1a12dd, tag v1.0.0, marked Latest:
+Published 2026-12-22 from commit d1a12dd, tag v1.0.0:
 https://github.com/yungtristxn/iPhoneAirMirror/releases/tag/v1.0.0
 Anonymous downloads match the local hashes. The exact packaged EXE passed the
 checks above, and the source ZIP rebuilds offline with an empty Cargo home (using
@@ -45,8 +70,6 @@ the already built FFmpeg libraries).
 | windows-x64-setup.exe | 5f2215672e869d799d5c08e60262eacb0b665882ce122aba2c820e4a9c17b64c |
 | windows-x64-portable.zip | 94753bb93851c34feeaca2d70dbc769e479412af00106aed411f1ce1d93777fe |
 | source.zip | ae5366b4182c2df1c023df581ad3029ad9e4bb420c204ca84ead2c1d23f2e225 |
-
-Next: mirror an iPhone with sound for 30 minutes on 1.0.0 and record the result.
 
 ## Limits
 
